@@ -25,7 +25,7 @@ import subprocess
 from io import BytesIO
 import toml
 import contextlib
-import kornia
+# kornia is imported on first use (_kornia_losses): only loss_type psnr_loss / geman_mcclure_loss need it
 import inspect
 import types
 from collections import deque
@@ -8785,6 +8785,22 @@ def stable_l1_loss(predictions, targets, reduction: str = 'mean'):
         raise ValueError(f"Unsupported reduction type: {reduction}")
     return loss
 
+
+def _kornia_losses():
+    """kornia.losses, imported on first use (loss_type psnr_loss / geman_mcclure_loss only).
+
+    It used to be imported with this module: kornia 0.8.x runs torch.jit.script on about 40 functions while it imports,
+    and torch 2.14 printed "FutureWarning: `torch.jit.script` is deprecated" at the start of every run, whatever the
+    loss (2026-11-22 user). The scripted functions still work; the warning is kornia's, so it is silenced for this
+    import only."""
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=r"`torch\.jit\.script` is deprecated", category=FutureWarning)
+        import kornia.losses
+    return kornia.losses
+
+
 def conditional_loss(
     model_pred: torch.Tensor, 
     target: torch.Tensor, 
@@ -8828,9 +8844,9 @@ def conditional_loss(
     elif loss_type == "standard_deviation_loss":
         loss = standard_deviation_loss(model_pred, target, reduction="none")
     elif loss_type == "psnr_loss":
-        loss = kornia.losses.psnr_loss(model_pred, target, 1.0)
+        loss = _kornia_losses().psnr_loss(model_pred, target, 1.0)
     elif loss_type == "geman_mcclure_loss":
-        loss = kornia.losses.geman_mcclure_loss(model_pred, target)
+        loss = _kornia_losses().geman_mcclure_loss(model_pred, target)
     elif loss_type == "smooth_l2_log":
         loss = smooth_l2_log_loss(model_pred, target, reduction="none", delta=huber_c_reshaped)
     elif loss_type == "mse_pyramid_2d":
