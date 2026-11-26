@@ -1207,7 +1207,7 @@ class BaseDataset(torch.utils.data.Dataset):
                 else:
                     flex_tokens, _, _ = dropout_tags(flex_tokens, False)
 
-                caption = ", ".join(fixed_tokens + flex_tokens + fixed_suffix_tokens)
+                caption = f"{subset.caption_separator} ".join(fixed_tokens + flex_tokens + fixed_suffix_tokens)
 
             # process secondary separator
             if subset.secondary_separator:
@@ -1232,7 +1232,7 @@ class BaseDataset(torch.utils.data.Dataset):
         process_caption with every random choice fixed, in the same order: prefix/suffix, with
         enable_wildcard the first line of multiline captions (chosen before prefix/suffix) and the
         first option of wildcards (without it the caption is used whole), the keep_tokens /
-        keep_tokens_separator split joined with ", " (when shuffle, token warmup or tag dropout is
+        keep_tokens_separator split joined with caption_separator + space (when shuffle, token warmup or tag dropout is
         on, as in process_caption: a "fixed ||| tags ||| sentence" caption never reaches the text
         encoder with a literal separator), secondary separator and replacements. No caption dropout,
         shuffle, tag dropout or token warmup truncation.
@@ -1257,7 +1257,7 @@ class BaseDataset(torch.utils.data.Dataset):
             caption = re.sub(r"\{([^}]+)\}", lambda m: m.group(1).split("|")[0], caption)
             caption = caption.replace(replacer1, "{").replace(replacer2, "}")
 
-        # the fixed|flex|suffix split and ", " join of process_caption, in the original tag order
+        # The fixed|flex|suffix split and separator join of process_caption, in the original tag order.
         if subset.shuffle_caption or subset.token_warmup_step > 0 or subset.caption_tag_dropout_rate > 0:
             separator = getattr(subset, "keep_tokens_separator", None)
             fixed_tokens = []
@@ -1276,7 +1276,7 @@ class BaseDataset(torch.utils.data.Dataset):
                 if subset.keep_tokens > 0:
                     fixed_tokens = flex_tokens[: subset.keep_tokens]
                     flex_tokens = tokens[subset.keep_tokens :]
-            caption = ", ".join(fixed_tokens + flex_tokens + fixed_suffix_tokens)
+            caption = f"{subset.caption_separator} ".join(fixed_tokens + flex_tokens + fixed_suffix_tokens)
 
         # process secondary separator
         if subset.secondary_separator:
@@ -3599,6 +3599,8 @@ class FineTuningDataset(BaseDataset):
                             image_md = {"caption": line_md.get("caption", "")}
                             if "image_size" in line_md:
                                 image_md["image_size"] = line_md["image_size"]
+                            if "width" in line_md and "height" in line_md:
+                                image_md["image_size"] = [line_md["width"], line_md["height"]]
                             if "tags" in line_md:
                                 image_md["tags"] = line_md["tags"]
                             metadata[line_md["image_path"]] = image_md
@@ -3642,8 +3644,9 @@ class FineTuningDataset(BaseDataset):
             # Enumerate existing npz files
             strategy = LatentsCachingStrategy.get_strategy()
             npz_paths = []
-            for image_dir in image_dirs:
-                npz_paths.extend(glob.glob(os.path.join(image_dir, "*" + strategy.cache_suffix)))
+            if strategy is not None:
+                for image_dir in image_dirs:
+                    npz_paths.extend(glob.glob(os.path.join(image_dir, "*" + strategy.cache_suffix)))
             npz_paths = sorted(npz_paths, key=lambda item: len(os.path.basename(item)), reverse=True)  # longer paths first
 
             # Match image filename longer to shorter because some images share same prefix
@@ -3664,9 +3667,9 @@ class FineTuningDataset(BaseDataset):
                 # search npz if image_size is not given
                 npz_path = None
                 if image_size is None:
-                    image_without_ext = os.path.splitext(image_key)[0]
+                    abs_path_without_ext = os.path.normpath(os.path.splitext(abs_path)[0])
                     for candidate in npz_paths:
-                        if candidate.startswith(image_without_ext):
+                        if os.path.normpath(candidate).startswith(abs_path_without_ext):
                             npz_path = candidate
                             break
                     if npz_path is not None:
@@ -3695,6 +3698,7 @@ class FineTuningDataset(BaseDataset):
                     w, h = strategy.get_image_size_from_disk_cache_path(abs_path, npz_path)
                     image_info.image_size = (w, h)
                     size_set_from_cache_filename += 1
+                    image_info.latents_npz = npz_path
 
                 if self.skip_image_resolution is not None:
                     size = image_info.image_size
@@ -4353,8 +4357,11 @@ def debug_dataset(train_dataset, show_input_ids=False):
                     im = np.transpose(im, (1, 2, 0))  # c,H,W -> H,W,c
                     im = im[:, :, ::-1]  # RGB -> BGR (OpenCV)
 
-                    if "conditioning_images" in example:
-                        cond_img = example["conditioning_images"][j]
+                    cond_imgs = example.get("conditioning_images")
+                    if cond_imgs is None:
+                        cond_imgs = example.get("masked_images")
+                    if cond_imgs is not None:
+                        cond_img = cond_imgs[j]
                         logger.info(f"conditioning image size: {cond_img.size()}")
                         cond_img = ((cond_img.numpy() + 1.0) * 127.5).astype(np.uint8)
                         cond_img = np.transpose(cond_img, (1, 2, 0))

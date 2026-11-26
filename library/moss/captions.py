@@ -66,7 +66,7 @@ def canonical_caption(dataset: Any, subset: Any, caption: str) -> str:
             flex = tokens[:]
             if subset.keep_tokens > 0:
                 fixed, flex = flex[: subset.keep_tokens], tokens[subset.keep_tokens:]
-        caption = ", ".join(fixed + flex + suffix)
+        caption = f"{subset.caption_separator} ".join(fixed + flex + suffix)
 
     if subset.secondary_separator:
         caption = caption.replace(subset.secondary_separator, subset.caption_separator)

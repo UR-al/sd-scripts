@@ -16,3 +16,13 @@
 - bf16 소형 VAE에서 fp32 역정규화 on/off, 4D/5D 입력의 디코드가 정확히 일치했다. 영상 입력 거절 및 옵션 기본값도 검사했다.
 - GPU 속도/VRAM 및 실제 GPU dtype별 수치는 미측정이며 별도 GPU 검증이 필요하다. upstream의 속도/VRAM 개선 수치를 이 포크의 실측값으로 주장하지 않는다.
 - 1그룹 검증: 신규 VAE 테스트 46개 + 기존 `test_anima_crossattn_like_inference.py` 23개 = **69 passed**, 41.37초.
+
+## 2. train_util 작은 수정
+
+- 원본: `409ce9d6`, `d740b5ba`, `c3e2f3e3`, `8dbdefba`.
+- upstream의 분리된 dataset 파일 구조를 가져오지 않고 포크의 `library/train_util.py`에 반영했다.
+- 무작위 캡션 처리와 TE 캐시용 canonical 처리 두 곳 모두 `caption_separator + 공백`으로 토큰을 합친다. 쉼표 기본값의 결과는 유지된다.
+- FineTuning 캐시 탐색은 해석된 이미지 경로와 normpath로 비교하고, 발견한 파일을 `image_info.latents_npz`에 지정한다. 상대/절대 metadata 경로와 이름 접두사가 겹치는 두 파일을 실제 소형 NPZ로 검증했다.
+- JSONL width/height를 image_size로 전달하고, FineTuning 쪽에도 미설정 캐시 strategy 가드를 넣었다. 트리아지에서 이미 있다고 본 가드는 DreamBooth 쪽에만 있어 FineTuning에서는 필요했다.
+- dataset debug는 conditioning 값이 None이면 masked_images로 넘어가며 둘 다 None이면 건너뛴다. GUI 경계만 대체하여 표시되는 픽셀과 우선순위를 검사했다.
+- TDD: 신규 12개 중 수정 전 9개 실패/3개 통과. 경로 문자열의 slash 표현 대신 같은 파일인지 비교하도록 신규 테스트를 바로잡았다. 최종 신규/관련 기존 테스트 **48 passed**, 9.20초. 기존 테스트 변경 없음.
