@@ -101,6 +101,7 @@ import json
 import math
 import os
 import tempfile
+import weakref
 from collections import Counter, OrderedDict
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
@@ -116,11 +117,11 @@ import logging
 logger = logging.getLogger(__name__)
 
 FIX_ALGOS = {"loha", "abba", "gora", "ralora", "lora2", "diag-oft", "boft", "tlora", "tsm",
-             "lora", "locon", "ortholora", "dylora", "lokr", "glora", "ia3", "full", "tsm-lokr"}
+             "lora", "locon", "ortholora", "dylora", "lokr", "glora", "ia3", "full", "tsm-lokr", "routed-lokr"}
 
 # DoRA (dora_wd=True): trained and kept in the Forge file (dora_scale [out,1,...] for wd_on_output=True, [1,in,...] for
 # False — the axis Forge picks with dora_scale.shape[0] == out, weight_adapter/base.py:45).
-DORA_SUPPORTED = {"loha", "abba", "gora", "ralora", "lora2", "lora", "locon", "ortholora", "lokr", "tsm-lokr"}
+DORA_SUPPORTED = {"loha", "abba", "gora", "ralora", "lora2", "lora", "locon", "ortholora", "lokr", "tsm-lokr", "routed-lokr"}
 # The module classes swallow weight_decompose through **kwargs: no dora_scale is ever created (diag_oft.py:55,
 # boft.py:70, tlora.py, tsm.py, dylora.py:35, glora.py:55 (accepted, never used), ia3.py:31, full.py:48), although
 # kohya.py:263 logs "DoRA is enabled".
@@ -1528,6 +1529,116 @@ def mixed_timestep_chunk() -> bool:
     block-compile wrapper runs such a chunk through the eager Block._forward (the masked path's expert union changes
     with the chunk, so a compiled graph would be re-traced per combination)."""
     return any(len(set(v)) > 1 for v in _TSM_SAMPLE_T.values())
+
+
+# Routed-LoKr per-micro-step expert routing (library/routed_lokr.py)
+_ROUTED_EXPERT_IDS: Dict[int, Tuple[int, ...]] = {}
+# Tensor equality is elementwise, including equality through weakrefs. Key by identity instead.
+_ROUTED_EXPERT_PARAMS: "weakref.WeakValueDictionary[int, nn.Parameter]" = weakref.WeakValueDictionary()
+_ROUTED_STEP_SNAP: Dict[int, List[Tuple[dict, bool, Any]]] = {}
+_ROUTED_STEP_HOOK_HANDLES: List[Any] = []
+
+
+def _ensure_routed_step_hooks() -> None:
+    """Keep CAME / optimizer `group['step']` frozen on routed-expert parameter groups whose entire parameter list has
+    `p.grad is None` in this step (CAME increments `group['step']` at the top of its loop before skipping None grads)."""
+    if _ROUTED_STEP_HOOK_HANDLES:
+        return
+    from torch.optim.optimizer import register_optimizer_step_post_hook, register_optimizer_step_pre_hook
+
+    def _pre(optimizer, args, kwargs):
+        if not _ROUTED_EXPERT_PARAMS:
+            return
+        frozen: List[Tuple[dict, bool, Any]] = []
+        for g in getattr(optimizer, "param_groups", ()):
+            ps = g.get("params") or ()
+            if ps and any(id(p) in _ROUTED_EXPERT_PARAMS for p in ps) and all(p.grad is None for p in ps):
+                frozen.append((g, "step" in g, g.get("step")))
+        if frozen:
+            _ROUTED_STEP_SNAP[id(optimizer)] = frozen
+
+    def _post(optimizer, args, kwargs):
+        frozen = _ROUTED_STEP_SNAP.pop(id(optimizer), None)
+        if not frozen:
+            return
+        for g, had_step, prev_step in frozen:
+            if had_step:
+                g["step"] = prev_step
+            else:
+                g.pop("step", None)
+
+    _ROUTED_STEP_HOOK_HANDLES.append(register_optimizer_step_pre_hook(_pre))
+    _ROUTED_STEP_HOOK_HANDLES.append(register_optimizer_step_post_hook(_post))
+
+
+def get_route_experts(group_id: int = 0) -> Optional[Tuple[int, ...]]:
+    return _ROUTED_EXPERT_IDS.get(int(group_id))
+
+
+def mixed_route_chunk() -> bool:
+    """True while the current micro-step's rows route to different experts (B > 1 mixed batch): run eager."""
+    return any(len(set(v)) > 1 for v in _ROUTED_EXPERT_IDS.values())
+
+
+def mixed_block_compile_chunk() -> bool:
+    """skip_call for --anima_block_compile: mixed-timestep TSM chunks and mixed-expert Routed-LoKr chunks run eager."""
+    return mixed_timestep_chunk() or mixed_route_chunk()
+
+
+def _hoist_route_step(modules, ids: Tuple[int, ...]) -> None:
+    """Block compile: store the single expert index on each RoutedLokrModule as `_hx_route` so dynamo compiles at most
+    one Block graph per expert choice; pop `_hx_route` on mixed B > 1 chunks (which run eager via mixed_route_chunk)."""
+    single = len(set(ids)) == 1
+    e0 = int(ids[0]) if single and ids else None
+    for m in modules:
+        if single and e0 is not None:
+            m.__dict__["_hx_route"] = e0
+        else:
+            m.__dict__.pop("_hx_route", None)
+
+
+def set_route_experts(network, expert_ids) -> None:
+    """Set the routed expert id(s) (in -1..K-1) for this forward + checkpointed backward recompute."""
+    mods = _routed_lokr_modules(network) if network is not None else []
+    if isinstance(expert_ids, int):
+        ids = (int(expert_ids),)
+    elif isinstance(expert_ids, torch.Tensor):
+        ids = tuple(int(v) for v in expert_ids.detach().cpu().reshape(-1).tolist())
+    else:
+        ids = tuple(int(v) for v in expert_ids)
+    if not ids:
+        raise ValueError("routed-lokr: set_route_experts requires at least one expert id / 최소 1개 이상의 전문가 인덱스가 필요합니다")
+    if mods:
+        K = int(mods[0].num_experts)
+        bad = [v for v in ids if not (-1 <= v < K)]
+        if bad:
+            raise ValueError(
+                f"routed-lokr: expert id(s) {bad} out of range [-1, {K - 1}]"
+                f" / 전문가 인덱스 {bad} 가 허용 범위 [-1, {K - 1}] 밖입니다"
+            )
+        groups = {int(getattr(m, "mask_group_id", 0)) for m in mods}
+        for g in groups:
+            _ROUTED_EXPERT_IDS[g] = ids
+        if BLOCK_COMPILE:
+            _hoist_route_step(mods, ids)
+    else:
+        _ROUTED_EXPERT_IDS[0] = ids
+
+
+def clear_route_experts(network=None) -> None:
+    """Clear the routed expert id(s) after accelerator.backward (and after sampling)."""
+    if network is None:
+        _ROUTED_EXPERT_IDS.clear()
+        return
+    mods = _routed_lokr_modules(network)
+    if not mods:
+        _ROUTED_EXPERT_IDS.clear()
+        return
+    groups = {int(getattr(m, "mask_group_id", 0)) for m in mods}
+    for g in groups:
+        _ROUTED_EXPERT_IDS.pop(g, None)
+    for m in mods:
+        m.__dict__.pop("_hx_route", None)
 
 
 def _hoist_tsm_step(modules, ints: List[int]) -> None:
@@ -3721,10 +3832,13 @@ def apply_module_patches() -> None:
 
     from lycoris.wrapper import network_module_dict
 
-    from library import tsm_lokr
+    from library import routed_lokr, tsm_lokr
 
     if _install_mapping(network_module_dict, tsm_lokr.ALGO, tsm_lokr.get_module_class(),
                         "TSM routing with LoKr(+DoRA) experts (library/tsm_lokr.py)"):
+        new.append(_PATCH_LOG[-1])
+    if _install_mapping(network_module_dict, routed_lokr.ALGO, routed_lokr.get_module_class(),
+                        "Shared LoKr + deterministic hard-routed experts + DoRA (library/routed_lokr.py)"):
         new.append(_PATCH_LOG[-1])
 
     if new:
@@ -3852,6 +3966,18 @@ def prepare_network_kwargs(algo: str, net_kwargs: dict, logger=logger) -> dict:
         )
         if cfg.stage == 2:
             logger.info("tsm-lokr stage 2: start from the stage-1 file with --network_weights (not --resume)")
+    if algo == "routed-lokr":
+        from library import routed_lokr
+
+        cfg = routed_lokr.parse_config(kw)
+        routed_lokr.set_active_config(cfg)
+        logger.info(
+            f"routed-lokr: K={cfg.num_experts} triggers={list(cfg.triggers)} strip_trigger={cfg.strip_trigger}"
+            f" shared=(lokr f={cfg.shared_factor} full={cfg.shared_full_matrix})"
+            f" expert=({cfg.expert_algo} f={cfg.expert_factor} full={cfg.expert_full_matrix} dim={cfg.expert_dim}"
+            f" alpha={cfg.expert_alpha:g}) dora={cfg.dora} ({cfg.dora_mode})"
+            f" lr=(shared={cfg.shared_lr}, expert={cfg.expert_lr}, ratio={cfg.expert_lr_ratio:g})"
+        )
     if algo == "ortholora" and _str_bool(kw.get("dora_wd", False)) and not _str_bool(kw.get("wd_on_output", True)):
         raise ValueError(
             "ortholora normalises DoRA on the output axis only (ortholora.py:137): wd_on_output=False would be ignored."
@@ -3972,7 +4098,9 @@ def after_network_created(network, args, logger=logger) -> None:
 
         def prepare_optimizer_params(*a, **k):
             # Leave frozen tensors (TSM stage-2 experts, RaLoRA block layers' unused dense factors) out of the
-            # optimizer: kohya.py:1520 takes every parameter. A no-op when nothing is frozen.
+            # optimizer: kohya.py:1520 takes every parameter. For routed-lokr, split parameters into separate
+            # `shared` and `expert_0..{K-1}` (+ zero-WD `*_dora`) groups with distinct shared_lr / expert_lr so CAME
+            # group_shapes sees a fixed active tensor count per group and inactive experts never step.
             res = orig_prepare(*a, **k)
             groups, descs = (res if isinstance(res, tuple) else (res, None))
             aligned = descs is not None and len(descs) == len(groups)
@@ -3983,6 +4111,12 @@ def after_network_created(network, args, logger=logger) -> None:
                     kept_groups.append({**g, "params": params})
                     if aligned:
                         kept_descs.append(descs[i])
+            rl_mods = _routed_lokr_modules(network)
+            if rl_mods:
+                kept_groups, kept_descs = _split_routed_optimizer_groups(
+                    rl_mods, kept_groups, kept_descs if aligned else None, a, k
+                )
+                aligned = kept_descs is not None and len(kept_descs) == len(kept_groups)
             if not isinstance(res, tuple):
                 return kept_groups
             return kept_groups, (kept_descs if aligned else descs)
@@ -4023,6 +4157,138 @@ def after_network_created(network, args, logger=logger) -> None:
 
     if kinds.get("TSMLokrModule"):
         _after_tsm_lokr_created(network, args, cfg, logger)
+    if kinds.get("RoutedLokrModule"):
+        _after_routed_lokr_created(network, args, cfg, logger)
+
+
+def _routed_lokr_modules(network) -> List[nn.Module]:
+    return [m for m in _all_loras(network) if type(m).__name__ == "RoutedLokrModule"]
+
+
+def _make_group_lr(value: float, template_lr: Any) -> Any:
+    if isinstance(template_lr, torch.Tensor):
+        return torch.tensor(float(value), dtype=template_lr.dtype, device=template_lr.device)
+    return float(value)
+
+
+def _split_routed_optimizer_groups(
+    rl_mods: List[nn.Module],
+    groups: List[dict],
+    descs: Optional[List[str]],
+    call_args: tuple,
+    call_kwargs: dict,
+) -> Tuple[List[dict], Optional[List[str]]]:
+    """Partition RoutedLokrModule parameters into `unet_shared` (+ `unet_shared_dora`) and `unet_expert_0..{K-1}`
+    (+ `unet_expert_*_dora`) with `shared_lr` / `expert_lr` and `weight_decay=0.0` on DoRA magnitudes."""
+    rcfg = rl_mods[0].cfg
+    routed_param_ids = {id(p) for m in rl_mods for p in m.parameters()}
+
+    # Infer caller's base unet/default lr
+    unet_lr = call_kwargs.get("unet_lr")
+    default_lr = call_kwargs.get("learning_rate")
+    if unet_lr is None and len(call_args) >= 2:
+        unet_lr = call_args[1]
+    if default_lr is None and len(call_args) >= 3:
+        default_lr = call_args[2]
+
+    template_group: dict = {}
+    template_lr: Any = None
+    other_groups: List[dict] = []
+    other_descs: List[str] = []
+    for idx, g in enumerate(groups):
+        ps = g.get("params") or []
+        if any(id(p) in routed_param_ids for p in ps) and not template_group:
+            template_group = {k: v for k, v in g.items() if k not in ("params", "initial_lr")}
+            template_lr = g.get("lr")
+        non_routed = [p for p in ps if id(p) not in routed_param_ids]
+        if non_routed:
+            other_groups.append({**g, "params": non_routed})
+            if descs is not None and idx < len(descs):
+                other_descs.append(descs[idx])
+
+    base_lr_val = (
+        float(unet_lr)
+        if unet_lr is not None
+        else (float(default_lr) if default_lr is not None else (float(template_lr) if template_lr is not None else 2e-6))
+    )
+    shared_lr_val = float(rcfg.shared_lr) if rcfg.shared_lr is not None else base_lr_val
+    expert_lr_val = float(rcfg.expert_lr) if rcfg.expert_lr is not None else (shared_lr_val * float(rcfg.expert_lr_ratio))
+
+    out_groups: List[dict] = list(other_groups)
+    out_descs: List[str] = list(other_descs)
+
+    def _add_group(params: List[nn.Parameter], lr_val: float, name: str, is_dora: bool = False):
+        if not params:
+            return
+        grp = dict(template_group)
+        grp["params"] = params
+        grp["lr"] = _make_group_lr(lr_val, template_lr)
+        grp["name"] = name
+        grp["lr_description"] = name
+        if is_dora:
+            grp["weight_decay"] = 0.0
+        out_groups.append(grp)
+        out_descs.append(name)
+
+    shared_params = [p for m in rl_mods for p in m.shared.parameters() if p.requires_grad]
+    shared_dora = [m.dora_scale for m in rl_mods if m.dora_scale is not None and m.dora_scale.requires_grad]
+    _add_group(shared_params, shared_lr_val, "unet_shared", is_dora=False)
+    _add_group(shared_dora, shared_lr_val, "unet_shared_dora", is_dora=True)
+
+    for e in range(rcfg.num_experts):
+        ex_params = [p for m in rl_mods for p in m.experts[e].parameters() if p.requires_grad]
+        ex_dora = [
+            m.expert_dora_delta[e]
+            for m in rl_mods
+            if m.expert_dora_delta is not None and m.expert_dora_delta[e].requires_grad
+        ]
+        for p in ex_params:
+            _ROUTED_EXPERT_PARAMS[id(p)] = p
+        for p in ex_dora:
+            _ROUTED_EXPERT_PARAMS[id(p)] = p
+        _add_group(ex_params, expert_lr_val, f"unet_expert_{e}", is_dora=False)
+        _add_group(ex_dora, expert_lr_val, f"unet_expert_{e}_dora", is_dora=True)
+
+    logger.info(
+        f"routed-lokr optimizer groups: {len(out_groups)} groups"
+        f" (shared lr={shared_lr_val:g}, expert lr={expert_lr_val:g}, DoRA wd=0.0)"
+    )
+    return out_groups, (out_descs if descs is not None else None)
+
+
+def _after_routed_lokr_created(network, args, cfg: dict, logger=logger) -> None:
+    from library import lycoris_fast, routed_lokr
+
+    te = [
+        m.lora_name for m in getattr(network, "text_encoder_loras", None) or [] if type(m).__name__ == "RoutedLokrModule"
+    ]
+    if te:
+        raise ValueError(
+            f"routed-lokr: {len(te)} text-encoder modules (e.g. {te[0]}) are not supported (routing triggers are"
+            " stripped from TE captions); set network_train_unet_only=True"
+            " / routed-lokr: 텍스트 인코더 모듈은 지원하지 않습니다. network_train_unet_only=True 를 켜세요"
+        )
+    mods = _routed_lokr_modules(network)
+    routed_lokr.enable_compiled_rebuild(bool(lycoris_fast._REBUILD.enabled))
+    for m in mods:
+        for ex in m.experts:
+            for p in ex.parameters():
+                _ROUTED_EXPERT_PARAMS[id(p)] = p
+        if m.expert_dora_delta is not None:
+            for p in m.expert_dora_delta:
+                _ROUTED_EXPERT_PARAMS[id(p)] = p
+    _ensure_routed_step_hooks()
+    cfg["routed_lokr"] = True
+    summ = routed_lokr.size_summary(mods)
+    c = mods[0].cfg
+    logger.info(
+        f"routed-lokr: {summ['modules']} modules, shared={summ['shared_params'] / 1e6:.2f}M params +"
+        f" {c.num_experts}x{c.expert_algo} experts ({summ['expert_params_each'] / 1e6:.2f}M each,"
+        f" {summ['experts_params_total'] / 1e6:.2f}M total) + DoRA {summ['dora_params'] / 1e6:.2f}M"
+        f" = {summ['total_params'] / 1e6:.1f}M params ({summ['weights_fp32_gib']:.2f} GiB fp32,"
+        f" ~{summ['file_fp16_gib']:.2f} GiB fp16 file); compiled rebuild"
+        f" {'on' if routed_lokr._ROUTED_REBUILD.enabled else 'off'}"
+    )
 
 
 def _tsm_lokr_modules(network) -> List[nn.Module]:
@@ -4299,7 +4565,7 @@ def convert_state_dict_for_forge(network, state_dict: dict) -> Tuple["OrderedDic
             fmt = {"GoRAModule": "lora", "LohaModule": "loha", "DiagOFTModule": "oft", "ButterflyOFTModule": "boft",
                    "TSMModule": "tsm-native", "LoConModule": "lora", "LokrModule": "lokr",
                    "IA3Module": "ia3-native", "FullModule": "diff",
-                   "TSMLokrModule": "tsm-lokr-native"}.get(kind, "native")
+                   "TSMLokrModule": "tsm-lokr-native", "RoutedLokrModule": "routed-lokr-native"}.get(kind, "native")
             if kind in ("DiagOFTModule", "ButterflyOFTModule"):
                 # the identity buffer (diag_oft.py:82, boft.py:102) is not in their weight_list and Forge's OFT/BOFT
                 # adapters never read it: left in, Forge reports one unmatched key per module
@@ -4340,7 +4606,15 @@ def _save_weights_for_forge(network, orig_save, file, dtype, metadata, log) -> A
 
         md[tsm_lokr.METADATA_EXPERT_KEY] = "lokr"
         md[tsm_lokr.METADATA_CONFIG_KEY] = tsm_lokr.metadata_json(tl[0], _tsm_timestep_dtype(network))
-    mixed = dtype in (torch.float16, torch.bfloat16) and any(k.endswith(".dora_scale") for k in converted)
+    rl = _routed_lokr_modules(network)
+    if rl:
+        from library import routed_lokr
+
+        base_sha = str(md.get("ss_new_sd_model_hash") or md.get("ss_sd_model_hash") or "")
+        md[routed_lokr.METADATA_CONFIG_KEY] = routed_lokr.metadata_json(rl[0], base_sha256=base_sha)
+    mixed = dtype in (torch.float16, torch.bfloat16) and any(
+        k.endswith((".dora_scale", ".expert_dora_delta")) for k in converted
+    )
     if mixed:
         # Supply the final tensors to LyCORIS so its hash and serializer see the same mixed-precision state.
         for key, value in converted.items():
@@ -4497,6 +4771,19 @@ def _load_weights_adapted(network, file, log):
     else:
         weights_sd = torch.load(file, map_location="cpu")
         metadata = getattr(weights_sd, "_metadata", {}).get("", {}) if hasattr(weights_sd, "_metadata") else {}
+    routed_modules = _routed_lokr_modules(network)
+    if routed_modules and metadata.get("ss_routed_lokr"):
+        from library import routed_lokr
+
+        saved_config = json.loads(metadata["ss_routed_lokr"])
+        current_config = json.loads(routed_lokr.metadata_json(routed_modules[0]))
+        # Shape checks cannot detect swapped trigger meanings or a changed DoRA mode.
+        for key in ("version", "triggers", "dora_mode"):
+            if saved_config.get(key) != current_config[key]:
+                raise ValueError(
+                    f"routed-lokr: {file}: incompatible {key}: saved={saved_config.get(key)!r},"
+                    f" requested={current_config[key]!r} / 저장 파일과 요청 설정이 다릅니다"
+                )
     network._apply_nora_metadata(metadata)
     weights_sd = adapt_state_dict_to_network(network, weights_sd, metadata, log)
     network.weights_sd = weights_sd
@@ -4510,6 +4797,14 @@ def _load_weights_adapted(network, file, log):
             raise ValueError(
                 f"tsm-lokr stage 2: {len(lost)} expert tensors are missing from {file} (e.g. {lost[0]}); stage 2 trains"
                 " only the router on top of the stage-1 experts / tsm-lokr 2단계: 1단계 전문가 가중치가 파일에 없습니다"
+            )
+    routed_prefixes = tuple(f"{m.lora_name}." for m in _routed_lokr_modules(network))
+    if routed_prefixes and missing:
+        lost_r = [k for k in missing if k.startswith(routed_prefixes)]
+        if lost_r:
+            raise ValueError(
+                f"routed-lokr: {len(lost_r)} adapter tensors are missing from {file} (e.g. {lost_r[0]})"
+                f" / routed-lokr: 파일 {file} 에 필수 어댑터 텐서 {len(lost_r)}개가 없습니다(예: {lost_r[0]})"
             )
     state = {}
     if missing:
@@ -4726,6 +5021,33 @@ def check_tsm_lokr_args(args) -> None:
             if getattr(args, attr, None):
                 refuse(f"tsm_grouped_accumulation=True cannot be combined with {flag}",
                        f"tsm_grouped_accumulation=True 는 {flag} 와 함께 쓸 수 없습니다")
+
+
+def check_routed_lokr_args(args) -> None:
+    """Start-up checks for algo=routed-lokr that require trainer args. Raises bilingual ValueError."""
+    from library import routed_lokr
+
+    cfg = routed_lokr.ACTIVE_CONFIG
+    if cfg is None:
+        return
+
+    def refuse(en: str, ko: str):
+        raise ValueError(f"routed-lokr: {en} / routed-lokr: {ko}")
+
+    if getattr(args, "deepspeed", False):
+        refuse("--deepspeed is not supported", "--deepspeed 는 지원하지 않습니다")
+    if getattr(args, "use_ramtorch_network", False):
+        refuse("--use_ramtorch_network is not supported; use --use_ramtorch (base weights) instead",
+               "--use_ramtorch_network 은 지원하지 않습니다(--use_ramtorch 는 가능)")
+    if getattr(args, "scale_weight_norms", None):
+        refuse("--scale_weight_norms has no single static weight to rescale",
+               "--scale_weight_norms 는 지원하지 않습니다")
+    if getattr(args, "dim_from_weights", False):
+        refuse("--dim_from_weights is not supported (use --network_weights)",
+               "--dim_from_weights 대신 --network_weights 를 쓰세요")
+    if getattr(args, "network_train_text_encoder_only", False):
+        refuse("text-encoder-only training is not supported",
+               "텍스트 인코더 단독 학습은 지원하지 않습니다")
 
 
 def _is_torch_adam(optimizer) -> bool:

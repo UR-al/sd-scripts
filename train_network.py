@@ -127,6 +127,7 @@ class NetworkTrainer:
         self._lycoris_fix_defer_clear = False  # True between a training forward and its accelerator.backward
         self._lycoris_fix_tsm_checked = False
         self._lycoris_fix_sampling_logged = False
+        self._routed_lokr_cfg = None  # RoutedLokrConfig when algo=routed-lokr
         self._tsm_offload = None  # TSM-LoKr core-expert offload manager (library/tsm_offload.py), algo=tsm-lokr only
         self._tsm_grouped_supported = False  # trainers that implement tsm_grouped_accumulation set this
 
@@ -1323,6 +1324,8 @@ class NetworkTrainer:
             return
         if getattr(self, "_lycoris_fix_on", False):
             self._lycoris_fix_clear_timestep()
+            if self._lycoris_fix_algo == "routed-lokr":
+                self._lycoris_fixes.clear_route_experts(self.network)
         if not self.tlora_enabled:
             return
         if self.tlora_use_network_method:
@@ -1444,9 +1447,12 @@ class NetworkTrainer:
         self._lycoris_fixes.clear_timestep(self.network)
 
     def _lycoris_fix_after_backward(self, network) -> None:
-        """Clear the T-LoRA mask / TSM timestep only now: the checkpointed forward has been recomputed in backward."""
+        """Clear the T-LoRA mask / TSM timestep / routed-lokr expert ids only now: the checkpointed forward has been
+        recomputed in backward."""
         self._lycoris_fix_defer_clear = False
         self.clear_tlora_mask_if_needed()
+        if self._lycoris_fix_algo == "routed-lokr":
+            self._lycoris_fixes.clear_route_experts(network)
         if self._lycoris_fix_tsm_checked:
             return
         self._lycoris_fix_tsm_checked = True
@@ -1550,6 +1556,9 @@ class NetworkTrainer:
         """
         Process a batch for the network
         """
+        if getattr(self, "_lycoris_fix_on", False) and getattr(self, "_lycoris_fix_algo", "") == "routed-lokr":
+            if "route_expert_ids" in batch and batch["route_expert_ids"] is not None:
+                self._lycoris_fixes.set_route_experts(accelerator.unwrap_model(network), batch["route_expert_ids"])
         with torch.no_grad():
             if "latents" in batch and batch["latents"] is not None:
                 latents = typing.cast(torch.FloatTensor, batch["latents"].to(device=accelerator.device))
@@ -2383,6 +2392,28 @@ class NetworkTrainer:
             logger.info("Injecting protected_tags_file into datasets...")
             for ds in train_dataset_group.datasets:
                 ds.protected_tags_file = args.protected_tags_file
+
+        # algo=routed-lokr: resolve and strip routing triggers BEFORE build_caption_variants / TE disk caching so Qwen3
+        # and *_anima_te.npz encode pure content captions without the routing token, and bad captions fail immediately.
+        if str(getattr(args, "network_module", "") or "").startswith("lycoris"):
+            _early_net_kw = {
+                item.split("=", 1)[0].strip(): item.split("=", 1)[1].strip()
+                for item in (getattr(args, "network_args", None) or [])
+                if isinstance(item, str) and "=" in item
+            }
+            if str(_early_net_kw.get("algo", "") or "").strip().lower() == "routed-lokr":
+                if getattr(args, "lycoris_stock", False):
+                    raise ValueError(
+                        "algo=routed-lokr exists only in the fixed LyCORIS paths (library/routed_lokr.py);"
+                        " remove --lycoris_stock / algo=routed-lokr 는 고친 경로에만 있습니다. --lycoris_stock 을 빼세요"
+                    )
+                from library import routed_lokr
+
+                self._routed_lokr_cfg = routed_lokr.parse_config(_early_net_kw)
+                routed_lokr.set_active_config(self._routed_lokr_cfg)
+                train_util.resolve_dataset_route_triggers(train_dataset_group, self._routed_lokr_cfg)
+                if val_dataset_group is not None:
+                    train_util.resolve_dataset_route_triggers(val_dataset_group, self._routed_lokr_cfg)
         if args.log_caption_tag_dropout:
             logger.info("Enabling caption tag dropout logging for datasets...")
             for ds in train_dataset_group.datasets:
@@ -2596,16 +2627,19 @@ class NetworkTrainer:
         if (
             not self._lycoris_fix_on
             and getattr(args, "lycoris_stock", False)
-            and str(net_kwargs.get("algo", "") or "").lower() == "tsm-lokr"
+            and str(net_kwargs.get("algo", "") or "").lower() in ("tsm-lokr", "routed-lokr")
         ):
+            _only_algo = str(net_kwargs.get("algo", "")).lower()
             raise ValueError(
-                "algo=tsm-lokr exists only in the fixed LyCORIS paths (library/tsm_lokr.py); remove --lycoris_stock"
-                " / algo=tsm-lokr 는 고친 경로에만 있습니다. --lycoris_stock 을 빼세요"
+                f"algo={_only_algo} exists only in the fixed LyCORIS paths; remove --lycoris_stock"
+                f" / algo={_only_algo} 는 고친 경로에만 있습니다. --lycoris_stock 을 빼세요"
             )
         if self._lycoris_fix_on:
             create_kwargs = self._lycoris_fix_prepare_kwargs(net_kwargs)
             if self._lycoris_fix_algo == "tsm-lokr":
                 self._lycoris_fixes.check_tsm_lokr_args(args)
+            elif self._lycoris_fix_algo == "routed-lokr":
+                self._lycoris_fixes.check_routed_lokr_args(args)
 
         # if a new network is added in future, add if ~ then blocks for each network (;'∀')
         if args.dim_from_weights:
@@ -4092,7 +4126,11 @@ class NetworkTrainer:
                     loss = pre_scaling_loss = loss_scaled = None
                     for sub_batch, chunk_weight in chunks:
                         if self._lycoris_fix_on:
-                            self._lycoris_fix_defer_clear = True  # keep the T-LoRA mask / TSM timestep until backward
+                            self._lycoris_fix_defer_clear = True  # keep the T-LoRA mask / TSM timestep / route until backward
+                            if self._lycoris_fix_algo == "routed-lokr" and "route_expert_ids" in sub_batch:
+                                self._lycoris_fixes.set_route_experts(
+                                    accelerator.unwrap_model(network), sub_batch["route_expert_ids"]
+                                )
                         self.on_micro_step_start(args, accelerator, sub_batch, unet)
                         c_loss, c_pre_scaling_loss, c_loss_scaled = self.process_batch(
                             sub_batch,

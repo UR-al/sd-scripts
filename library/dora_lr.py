@@ -20,7 +20,7 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-DORA_PARAM_SUFFIXES = (".dora_scale",)
+DORA_PARAM_SUFFIXES = (".dora_scale", ".expert_dora_delta")
 DECAY_KEYS = ("weight_decay", "adam_weight_decay")  # torch AdamW / adv_optm Muon_adv's AdamW path
 
 
@@ -57,7 +57,11 @@ def dora_weight_decay(args) -> float:
 
 
 def _is_dora_param(param: torch.nn.Parameter, name: str) -> bool:
-    return bool(getattr(param, "_is_dora_scale", False)) or name.endswith(DORA_PARAM_SUFFIXES)
+    return (
+        bool(getattr(param, "_is_dora_scale", False))
+        or name.endswith(DORA_PARAM_SUFFIXES)
+        or ".expert_dora_delta." in name
+    )
 
 
 def _description(group: Any, index: int) -> str:
@@ -113,12 +117,13 @@ def split_dora_param_groups(network, trainable_params, lr_descriptions: Optional
         for key in decay_keys or ():
             dora_group[key] = weight_decay
         dora_group.pop("initial_lr", None)  # the scheduler must start from this group's own lr
-        if "name" in dora_group:
+        routed = getattr(network, "_lycoris_algo_fixes_cfg", {}).get("algo") == "routed-lokr"
+        if "name" in dora_group and not (routed and str(group["name"]).endswith("_dora")):
             dora_group["name"] = f"{group['name']}_dora"
-        if "lr_description" in dora_group:
+        if "lr_description" in dora_group and not (routed and str(group["lr_description"]).endswith("_dora")):
             dora_group["lr_description"] = f"{group['lr_description']}_dora"
         out_groups.append(dora_group)
-        out_desc.append(f"{description}_dora")
+        out_desc.append(description if routed and str(description).endswith("_dora") else f"{description}_dora")
         moved += len(dora)
     lr_text = lr_dora if lr_dora is not None else f"same as the others ({default_lr})"
     if decay_keys is None:

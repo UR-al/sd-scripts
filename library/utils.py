@@ -131,7 +131,7 @@ def weighs_to_device(layer: nn.Module, device: torch.device):
 
 def lora_tensor_dtype(key: str, dtype: Optional[torch.dtype]) -> Optional[torch.dtype]:
     """Keep the small learned changes in DoRA magnitudes when casting adapter weights."""
-    if key.endswith(".dora_scale") and dtype in (torch.float16, torch.bfloat16):
+    if key.endswith((".dora_scale", ".expert_dora_delta")) and dtype in (torch.float16, torch.bfloat16):
         return torch.float32
     return dtype
 
