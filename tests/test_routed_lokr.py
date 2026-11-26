@@ -1,11 +1,11 @@
 """CPU unit tests for Routed-LoKr (`algo=routed-lokr`, library/routed_lokr.py & routed_lokr_export.py).
 
 Covers all 7 verification items from `routed_lokr_impl_brief_1126.md`:
-1. Step-0 exact parity with the base model across all experts, dora modes, and expert algos (`lokr`, `lora`).
+1. Step-0 fp32 numerical parity and bf16 bitwise parity across experts, dora modes, and expert algos (`lokr`, `lora`).
 2. Unselected experts have `p.grad is None` (strictly None, including DoRA deltas) + CAME parameter-group step isolation
    (inactive groups keep `step` unincremented, empty state, zero weight decay, zero momentum drift).
 3. `B=1` vs mixed `B>1` forward output & backward gradient parity + `micro_batch.split_batch` routing split + fp64 DoRA math.
-4. `--anima_block_compile` trace integrity (0 graph breaks, eager/compiled parity with and without GC, hoisted expert cache,
+4. `--anima_block_compile` trace integrity (0 graph breaks, eager/compiled parity with GC, hoisted expert cache,
    mixed-batch eager skip, and automatic disable of `anima_ckpt_nograd_merged` / `anima_ckpt_reuse_attn`).
 5. Save / load / `routed_lokr_export.py` (`bake-point` & `slider-bundle` + `resolve_era_slider`) round-trip error bounds.
 6. Caption trigger parser & dataset resolver: 0/2+ trigger startup errors with file path, `strip_trigger=True/False`,
@@ -147,7 +147,7 @@ def make_routed_net(model, **kw):
 
 
 # ======================================================================================================================
-# 1. Step-0 exact parity with base model
+# 1. Step-0 numerical fp32 parity and bitwise bf16 parity with base model
 # ======================================================================================================================
 
 
@@ -177,7 +177,7 @@ def test_step0_output_matches_base_across_experts_and_modes(expert_algo, dora_mo
         if not dora_wd:
             assert torch.equal(y, y_base), f"non-DoRA step 0 must be bit-identical for expert {e}"
         else:
-            # m_S / (||W0|| + eps) differs from 1 by <= eps / ||W0|| (~2e-8 in fp32, bit-identical in bf16/fp16)
+            # The eps term allows a small fp32 difference; bf16 bitwise parity is checked separately below.
             assert torch.allclose(y, y_base, rtol=1e-6, atol=1e-6), f"DoRA step 0 mismatch for expert {e}"
 
     # Under bf16 autocast on bf16 base weights (production setup), step 0 is bit-for-bit identical to base
@@ -226,9 +226,39 @@ def test_step0_network_level_matches_base_model():
 # ======================================================================================================================
 
 
+@pytest.mark.parametrize("tensor_lr", [False, True])
+@pytest.mark.parametrize("net_kw, expert_dora_lr", [({}, 3e-6), ({"shared_lr": 4e-6, "expert_lr": 1e-6}, 1.5e-6)])
+def test_dora_lr_override_preserves_routed_expert_ratio(net_kw, expert_dora_lr, tensor_lr, caplog):
+    net = make_routed_net(make_model(), **net_kw)
+    groups, descs = net.prepare_optimizer_params(text_encoder_lr=None, unet_lr=2e-6, learning_rate=2e-6)
+    for group in groups:
+        group["lr"] = torch.tensor(float(group["lr"]), dtype=torch.float64) if tensor_lr else float(group["lr"])
+    original_lrs = {group["name"]: float(group["lr"]) for group in groups}
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="library.dora_lr"):
+        split, _ = dora_lr.split_dora_param_groups(
+            net, groups, descs, lr_dora=6e-6, default_lr=2e-6, weight_decay=0.0, decay_keys=("weight_decay",)
+        )
+    by_name = {group["name"]: group for group in split}
+    assert float(by_name["unet_shared_dora"]["lr"]) == pytest.approx(6e-6)
+    for expert in range(4):
+        group = by_name[f"unet_expert_{expert}_dora"]
+        assert float(group["lr"]) == pytest.approx(expert_dora_lr)
+        assert group["weight_decay"] == 0
+        assert isinstance(group["lr"], torch.Tensor) == tensor_lr
+        if tensor_lr:
+            assert group["lr"].dtype == torch.float64 and group["lr"].device.type == "cpu"
+        assert group["name"] in caplog.text
+    for name, rate in original_lrs.items():
+        if not name.endswith("_dora"):
+            assert float(by_name[name]["lr"]) == rate
+
+
 @pytest.mark.parametrize("group_shapes", [False, True])
 @pytest.mark.parametrize("bias_correction", [False, True])
 def test_unselected_experts_grad_none_and_came_group_step_isolation(came_cls, bias_correction, group_shapes):
+    # Even with group_shapes=True, CPU parameters take CAME's per-parameter path: _grouped_eligible requires
+    # p.is_cuda and no staging. This test does not exercise the grouped CUDA update kernel.
     model = make_model(seed=0)
     net = make_routed_net(model, expert_dim=2, expert_alpha=2.0)
     perturb_routed_network(net, seed=5)
@@ -814,10 +844,33 @@ def test_save_load_and_export_round_trip(tmp_path, expert_algo, save_dtype):
               "--pos", "2.35", "--format", "diff", "--save_precision", "float"])
     sd_l = load_file(bake_frac_lora)
     sd_d = load_file(bake_frac_diff)
+
+    def branch_reference(branch):
+        # Independent dense fp64 construction from stored factors/alpha; no exporter or delta_weight helpers.
+        sd = {key: value.detach().double() for key, value in branch.state_dict().items()}
+        if "lora_up.weight" in sd:
+            down = sd["lora_down.weight"]
+            return (sd["lora_up.weight"] @ down) * (float(sd["alpha"]) / down.shape[0])
+        w1 = sd["lokr_w1"] if "lokr_w1" in sd else sd["lokr_w1_a"] @ sd["lokr_w1_b"]
+        w2 = sd["lokr_w2"] if "lokr_w2" in sd else sd["lokr_w2_a"] @ sd["lokr_w2_b"]
+        rank = (sd["lokr_w2_b"].shape[0] if "lokr_w2_b" in sd else
+                sd["lokr_w1_b"].shape[0] if "lokr_w1_b" in sd else None)
+        scale = float(sd["alpha"]) / rank if rank is not None else 1.0
+        return torch.kron(w1, w2) * scale
+
     for m in laf._routed_lokr_modules(net2):
         dw_lora = sd_l[f"{m.lora_name}.lora_up.weight"].float() @ sd_l[f"{m.lora_name}.lora_down.weight"].float()
         dw_diff = sd_d[f"{m.lora_name}.diff"].float()
         assert rel(dw_lora, dw_diff) < 2e-6
+        # Spec v2 3.4: p=2.35 means expert 1 at 0.65 and expert 2 at 0.35. Interpolate V and m BEFORE normalising.
+        w0 = m.org_module[0].weight.detach().double()
+        direction = (w0 + branch_reference(m.shared)
+                     + 0.65 * branch_reference(m.experts[1]) + 0.35 * branch_reference(m.experts[2]))
+        magnitude = (m.dora_scale.detach().double() + 0.65 * m.expert_dora_delta[1].detach().double()
+                     + 0.35 * m.expert_dora_delta[2].detach().double())
+        expected = direction * (magnitude / (direction.norm(dim=1, keepdim=True) + torch.finfo(torch.float32).eps)) - w0
+        assert rel(dw_diff, expected) < 2e-6
+        assert rel(dw_lora, expected) < 3e-6
 
     sketch_path = str(tmp_path / "sketch.safetensors")
     rle.main(["--mode", "bake-point", "--lora", native_path, "--base", base_path, "--out", sketch_path,
@@ -979,6 +1032,42 @@ def test_dataset_route_trigger_resolver_and_startup_failure():
         train_util.resolve_dataset_route_triggers(types.SimpleNamespace(datasets=[bad_ds]), cfg)
     msg = str(exc_info.value)
     assert "D:/set/B/bad_zero.png" in msg and "D:/set/D/bad_two.png" in msg
+
+
+@pytest.mark.parametrize("strip_trigger", [True, False])
+def test_multiline_caption_variants_share_route_and_strip_every_line(strip_trigger):
+    cfg = routed_lokr.parse_config({"routed_strip_trigger": strip_trigger})
+    caption = "artistname, era_b, 1girl ||| smile\n\n  \nera_b, artistname ||| indoors\n"
+    expected = "artistname, 1girl ||| smile\n\n  \nartistname ||| indoors\n" if strip_trigger else caption
+    assert routed_lokr.parse_caption_trigger(caption, cfg, path="variants.png") == (1, expected)
+    info = train_util.ImageInfo("v", 1, caption, False, False, "D:/set/variants.png")
+    info.caption_variants = ["stale variant"]
+    subset = types.SimpleNamespace(keep_tokens_separator="|||", caption_separator=",")
+    ds = types.SimpleNamespace(image_data={"v": info}, image_to_subset={"v": subset})
+    summary = train_util.resolve_dataset_route_triggers(types.SimpleNamespace(datasets=[ds]), cfg)
+    assert summary["era_b"] == 1 and sum(summary.values()) == 1
+    assert info.route_expert_id == 1 and info.caption == expected
+    if strip_trigger:
+        assert info.caption_variants is None
+
+
+@pytest.mark.parametrize("second_line", [
+    "artistname ||| indoors",  # missing
+    "artistname, era_c ||| indoors",  # different expert
+    "artistname, era_b, era_b ||| indoors",  # duplicate
+    "artistname ||| era_b, indoors",  # not in the fixed head
+])
+def test_multiline_caption_rejects_invalid_variant_with_image_path(second_line):
+    cfg = routed_lokr.parse_config({"routed_unmatched": "shared_only"})
+    caption = "artistname, era_b ||| smile\n\n" + second_line
+    path = "D:/set/bad_variants.png"
+    with pytest.raises(ValueError, match="bad_variants.png"):
+        routed_lokr.parse_caption_trigger(caption, cfg, path=path, allow_unmatched=True)
+    info = train_util.ImageInfo("v", 1, caption, False, False, path)
+    ds = types.SimpleNamespace(image_data={"v": info}, image_to_subset={})
+    with pytest.raises(ValueError, match="bad_variants.png"):
+        train_util.resolve_dataset_route_triggers(types.SimpleNamespace(datasets=[ds]), cfg)
+    assert info.caption == caption and info.route_expert_id is None
 
 
 # ======================================================================================================================

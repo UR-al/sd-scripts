@@ -320,8 +320,33 @@ def parse_caption_trigger(
     """Inspect the fixed head before the first `|||`, resolve exact routing trigger -> expert index in 0..K-1 (or -1
     when unmatched is allowed), and optionally strip ONLY the routing trigger while keeping shared tags like the artist tag.
 
-    Raises ValueError with `path` when 0 triggers match (under error policy) or >= 2 triggers match."""
+    Non-empty lines in a multi-line caption are variants: each must have the same single trigger, even when a
+    single-line unmatched caption is allowed. Preserve blank lines and strip the trigger from every variant.
+    Raises ValueError with `path` when a variant has missing, multiple, or conflicting triggers."""
     text = caption or ""
+    lines = text.splitlines(keepends=True)
+    if len(lines) > 1:
+        route = None
+        stripped_lines = []
+        for line_number, line in enumerate(lines, 1):
+            if not line.strip():
+                stripped_lines.append(line)
+                continue
+            body = line.rstrip("\r\n")
+            expert_id, stripped = parse_caption_trigger(
+                body, cfg, path=f"{path} (line {line_number})", sep_override=sep_override,
+                tag_sep=tag_sep, allow_unmatched=False,
+            )
+            if route is not None and expert_id != route:
+                raise _err(
+                    f"conflicting routing triggers in {path} (line {line_number}): expected {cfg.triggers[route]!r},"
+                    f" got {cfg.triggers[expert_id]!r}",
+                    f"{path}: {line_number}번째 줄의 라우팅 트리거가 다른 줄과 다릅니다",
+                )
+            route = expert_id
+            stripped_lines.append(stripped + line[len(body):])
+        if route is not None:
+            return route, "".join(stripped_lines)
     sep = sep_override if (sep_override is not None and sep_override != "") else cfg.separator
     tag_sep = tag_sep or ","
     if sep and sep in text:

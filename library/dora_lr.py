@@ -77,6 +77,9 @@ def split_dora_param_groups(network, trainable_params, lr_descriptions: Optional
     and ``weight_decay`` for each of ``decay_keys`` (the weight-decay arguments the optimizer has; None: they could not be
     read, the DoRA magnitudes keep the optimizer's weight decay and a warning says so).
 
+    For routed-lokr's pre-split groups, lr_dora overrides the shared magnitude rate; expert magnitude rates retain
+    their original ratio to that shared rate, including explicit shared_lr/expert_lr overrides.
+
     Returns (trainable_params, lr_descriptions) unchanged when there is nothing to change: no DoRA parameters, or neither a DoRA
     lr nor a weight-decay argument."""
     if lr_dora is None and decay_keys is not None and not decay_keys:
@@ -96,6 +99,9 @@ def split_dora_param_groups(network, trainable_params, lr_descriptions: Optional
         trainable_params = [{"params": list(trainable_params)}]  # plain tensor list: one group at the optimizer's lr
     groups: List[Dict[str, Any]] = [dict(g) for g in trainable_params]
     descriptions = list(lr_descriptions) if lr_descriptions is not None else [_description(g, i) for i, g in enumerate(groups)]
+    routed = getattr(network, "_lycoris_algo_fixes_cfg", {}).get("algo") == "routed-lokr"
+    # Capture the original shared rate before applying the DoRA override to any group.
+    routed_shared_lr = next((float(g["lr"]) for g in groups if g.get("name") == "unet_shared_dora"), None) if routed else None
 
     out_groups, out_desc, moved = [], [], 0
     for index, group in enumerate(groups):
@@ -113,11 +119,22 @@ def split_dora_param_groups(network, trainable_params, lr_descriptions: Optional
         dora_group = {**group, "params": dora}
         if lr_dora is not None:
             base_lr = group.get("lr", default_lr)
-            dora_group["lr"] = torch.tensor(lr_dora, dtype=base_lr.dtype) if isinstance(base_lr, torch.Tensor) else lr_dora
+            ratio = 1.0
+            name = str(group.get("name", ""))
+            if routed and name.startswith("unet_expert_") and name.endswith("_dora"):
+                if routed_shared_lr is None or routed_shared_lr <= 0:
+                    raise ValueError("routed-lokr: a positive shared DoRA lr is required to preserve the expert/shared ratio")
+                ratio = float(base_lr) / routed_shared_lr
+            target_lr = lr_dora * ratio
+            if routed and isinstance(base_lr, torch.Tensor):
+                dora_group["lr"] = base_lr.new_tensor(target_lr)
+            else:
+                dora_group["lr"] = torch.tensor(target_lr, dtype=base_lr.dtype) if isinstance(base_lr, torch.Tensor) else target_lr
+            if routed:
+                logger.info(f"routed-lokr DoRA lr: {name}={target_lr:g} (shared override={lr_dora:g}, ratio={ratio:g})")
         for key in decay_keys or ():
             dora_group[key] = weight_decay
         dora_group.pop("initial_lr", None)  # the scheduler must start from this group's own lr
-        routed = getattr(network, "_lycoris_algo_fixes_cfg", {}).get("algo") == "routed-lokr"
         if "name" in dora_group and not (routed and str(group["name"]).endswith("_dora")):
             dora_group["name"] = f"{group['name']}_dora"
         if "lr_description" in dora_group and not (routed and str(group["lr_description"]).endswith("_dora")):
@@ -126,6 +143,8 @@ def split_dora_param_groups(network, trainable_params, lr_descriptions: Optional
         out_desc.append(description if routed and str(description).endswith("_dora") else f"{description}_dora")
         moved += len(dora)
     lr_text = lr_dora if lr_dora is not None else f"same as the others ({default_lr})"
+    if routed and lr_dora is not None:
+        lr_text = f"shared {lr_dora:g}, expert/shared ratios preserved (per-group rates above)"
     if decay_keys is None:
         decay_text = "the optimizer's own (its arguments could not be read)"
     else:
