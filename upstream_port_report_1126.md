@@ -97,3 +97,26 @@ $env:TRITON_CACHE_DIR = Join-Path $env:TEMP 'triton'
 
 최종 변경 범위는 요청한 네 그룹과 그 테스트/문서다. 그룹당 한 커밋으로 정리했고, push하지 않았다.
 테스트 산출물/베이스 비교용 소스는 `.upport-test-tmp`에만 남겨 커밋에서 제외했다. `git diff --check`를 통과했다.
+
+## 검토 반영 (11-26)
+
+Claude 검토의 확인된 5개 항목을 테스트부터 재현하고 수정했다. 기존 네 이식 커밋 뒤에 추가 커밋 하나로 반영한다.
+
+1. **FineTuning 캐시 파일명 일치**: 같은 디렉터리에서 basename 전체가 `<이미지 stem>_<W>x<H><cache_suffix>`와 일치할 때만 후보로 선택한다. stem과 suffix는 정규식 escape 처리했다. `img10`이 메타데이터에 없는 경우와 `image_size`를 가진 경우 모두 `img1`이 `img10` 캐시의 크기를 읽는 실패를 확인한 뒤 수정했다.
+2. **캐시 발견과 유효성 검사 분리**: 발견한 npz는 크기를 알아내는 데만 사용한다. `absolute_path`는 이미지 경로로 유지하고 생성 시 `latents_npz`를 설정하지 않는다. 변경된 이미지 때문에 캐시의 크기를 신뢰할 수 없으면 실제 이미지에서 크기를 다시 읽는다. 정상 캐시 패스에서 bucket, flip, alpha mask, augmentation variants/hash, 원본 변경 여부를 검사하고 필요하면 재생성한다. jitter의 이전 패스에서 설정된 disk 경로도 다음 해상도의 검사를 건너뛰지 않도록 했다.
+   - 원본이 없는 유효 캐시는 **정상 검사에 통과한 경우에만 재사용**한다. 절대/상대 메타데이터 경로 모두 실제 캐시 패스를 거쳐 재사용하며 인코더를 호출하지 않는 것을 확인했다. 원본이 없고 필요한 flip 캐시도 없는 경우에는 재생성할 원본을 읽다가 `FileNotFoundError`로 중단한다. 유효하지 않은 캐시를 조용히 사용하는 예외는 두지 않았다. 기존의 명시적 `skip_cache_check` 옵션 동작은 유지한다.
+3. **ImageInfo 키워드 인자**: 위치 인자로 잘못 전달되던 `is_val`, `absolute_path`, `caption_dropout_rate`를 명시적인 키워드 인자로 전달한다. 실제 이미지 경로, `is_reg=False`, `is_val=False`, dropout 0.25를 검증한다.
+4. **CPU adaptive 미리보기 fp32**: 미리보기의 adaptive manager, 가상 latent, noising 입력 dtype을 float32로 고정했다. fp16/bf16의 CPU Dirichlet/Beta 미지원 오류를 각각 재현했으며 수정 후 정상 샘플링을 확인했다. 실제 학습의 mixed precision 설정과 샘플러 경로는 변경하지 않았다.
+5. **히스토그램 정밀도**: binning 입력을 float32로 변환하고 기존 `np.rint` 반올림은 유지한다. 이미 half로 양자화된 값은 이후 cast만으로 복구되지 않으므로 위 미리보기 샘플링 자체도 fp32로 수행한다. fp16 균등 샘플에서 512~997 구간의 짝수/홀수 개수가 23,910/8,030으로 갈리는 실패를 확인했다. fp16/bf16 설정 모두 고정 seed 65,536개 샘플의 짝수/홀수 비율이 0.9~1.1인지 검사한다. 문서와 미리보기 헤더에도 CPU fp32 동작을 명시했다.
+
+검증은 동일 Python과 `.upport-test-tmp/run-python.ps1` 환경으로 수행했다. 모든 Python 프로세스의 `CUDA_VISIBLE_DEVICES=-1`, TEMP/TMP 및 컴파일 캐시는 worktree 내부로 제한했다. DiT/TE 로딩·학습·GPU 실행·push는 하지 않았다.
+
+- 실패 재현: 파일명 충돌 **2 failed**, ImageInfo **1 failed**, 캐시 발견/검증 **11 failed**, 미리보기 신규 검사 **6 failed, 2 passed**. 로그는 `.upport-test-tmp/review-*-red.log`에 있다.
+- 수정 후 집중 검사: 캐시/메타데이터/기존 캡션·debug **24 passed**, 미리보기/반올림 **29 passed**.
+- 신규 테스트 8개 파일 전체: **144 passed**, failure/skip 없음, **57.29초**. 기존 126개에서 18개 증가했고 실제 VAE CPU 동등성 검사도 통과했다. 기존 캐시 테스트는 생성 직후 경로 확인에서 정상 검사 후 재사용·값 확인으로 강화했고, 기존 dtype 테스트는 검토에서 요청한 CPU fp32 계약으로 바꿔 fp16/bf16 및 stream 옵션 조합을 검사한다. 로그: `.upport-test-tmp/review-new-tests.log`.
+- 회귀 (a), 지정 15개 파일 전체: **1001 passed, 2 failed**, skip 없음, **201.40초**. 위에 기록한 기존 OFT `case3-8`, `case3-256`의 `diag_oft.py:259` non-contiguous `view` 오류 두 건과 일치하며 새로운 실패는 없다. 로그: `.upport-test-tmp/review-regression-a.log`.
+- 회귀 (b), 지정 2개 파일 전체: **106 passed, 41 skipped**, failure 없음, **595.71초**. skip 41개는 모두 `tests/test_anima_block_compile.py:342`의 `no bf16 backward on this CPU` 조건이다. 로그: `.upport-test-tmp/review-regression-b.log`.
+
+신규 테스트가 끝난 뒤 회귀 (a), (b)를 각각 별도 Python 프로세스로 실행했다. 수정 후 신규/회귀 테스트의 새로운 실패는 없으며, 기존 OFT 두 실패를 그대로 보고한다. 최종 `git diff --check`를 통과했다. 테스트 파일과 보고서를 포함한 변경은 추가 로컬 커밋 하나로 정리하고 push하지 않는다.
+
+원래 VAE·LoRA 도구 구현은 수정하지 않았다. 기존 보고서의 VAE 속도/VRAM 및 실제 GPU 커널 검증 보류는 그대로이며, 이번 다섯 수정의 기능 검증은 CPU에서 완료했다.

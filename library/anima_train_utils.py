@@ -223,14 +223,15 @@ def build_timestep_preview(args):
     h, w = (sizes * 2 if len(sizes) == 1 else sizes)
     h, w = h // 8, w // 8
     device = torch.device("cpu")
-    weight_dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}.get(getattr(args, "mixed_precision", None), torch.float32)
-    input_dtype = torch.float32 if getattr(args, "anima_stream_fp32", False) else weight_dtype
+    # CPU Beta sampling does not support half precision. Sampling in float32
+    # also prevents quantization from creating even/odd histogram artifacts.
+    preview_dtype = torch.float32
     scheduler = sd3_train_utils.FlowMatchEulerDiscreteScheduler(num_train_timesteps=1000, shift=args.discrete_flow_shift)
     adaptive = None
     adaptive_info = ""
     if getattr(args, "adaptive_timestep_sampling", False):
         adaptive = AdaptiveTimestepManager(
-            noise_scheduler=scheduler, device=device, dtype=weight_dtype, model_type="flow_matching",
+            noise_scheduler=scheduler, device=device, dtype=preview_dtype, model_type="flow_matching",
             hidden_channels=args.adaptive_sampler_hidden_channels, hidden_depth=args.adaptive_sampler_hidden_depth,
             min_timestep=0 if args.min_timestep is None else args.min_timestep, max_timestep=args.max_timestep,
         )
@@ -248,12 +249,12 @@ def build_timestep_preview(args):
 
     @torch.no_grad()
     def sample_timesteps(batch_size):
-        latents = torch.zeros(batch_size, 16, h, w, device=device, dtype=weight_dtype)
+        latents = torch.zeros(batch_size, 16, h, w, device=device, dtype=preview_dtype)
         fixed = adaptive.sample_timesteps(latents, 1000) if adaptive is not None else None
         # These are the same manager -> fixed_timesteps -> noising calls used by
         # AnimaNetworkTrainer.get_noise_pred_and_target, including sampling precedence.
         _, timesteps, _ = flux_train_utils.get_noisy_model_input_and_timesteps(
-            args, scheduler, latents, torch.ones_like(latents), device, input_dtype,
+            args, scheduler, latents, torch.ones_like(latents), device, preview_dtype,
             fixed_timesteps=fixed, is_train=True,
         )
         return timesteps
@@ -270,7 +271,7 @@ def build_timestep_preview(args):
     if adaptive is not None:
         shift_info = "ignored: adaptive sampler supplies fixed timesteps"
     header = (f"Anima timestep distribution: timestep_sampling={args.timestep_sampling}, {timestep_presets.describe(args)}, "
-              f"discrete_flow_shift={args.discrete_flow_shift} ({shift_info}), resolution={resolution}, dtype={input_dtype}")
+              f"discrete_flow_shift={args.discrete_flow_shift} ({shift_info}), resolution={resolution}, preview dtype={preview_dtype}")
     if epoch is not None:
         header += f", epoch={epoch}, active preset={timestep_presets.active_sigmoid_preset(args)}"
     header += adaptive_info

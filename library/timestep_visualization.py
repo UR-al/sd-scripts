@@ -28,6 +28,7 @@ N_TIMESTEPS_PER_LINE = 25
 
 def timesteps_to_bin_indices(timesteps: np.ndarray, num_train_timesteps: int) -> np.ndarray:
     """Round float32 scheduler grid points (e.g. 250.99998) to their intended bins."""
+    timesteps = np.asarray(timesteps, dtype=np.float32)
     return np.clip(np.rint(timesteps).astype(np.int64), 0, num_train_timesteps - 1)
 
 

@@ -96,10 +96,37 @@ def test_preview_does_not_misrepresent_separate_training_paths(options):
 
 
 @pytest.mark.parametrize("stream_fp32", [False, True])
-def test_preview_matches_fork_timestep_dtype(stream_fp32):
-    options = ["--mixed_precision", "bf16"] + (["--anima_stream_fp32"] if stream_fp32 else [])
+@pytest.mark.parametrize("mixed_precision", ["fp16", "bf16"])
+def test_preview_uses_float32_on_cpu(stream_fp32, mixed_precision):
+    options = ["--mixed_precision", mixed_precision] + (["--anima_stream_fp32"] if stream_fp32 else [])
     sample, _, _ = anima_train_utils.build_timestep_preview(args_for(*options))
-    assert sample(8).dtype == (torch.float32 if stream_fp32 else torch.bfloat16)
+    timesteps = sample(8)
+    assert timesteps.dtype == torch.float32
+    assert timesteps.device.type == "cpu"
+
+
+@pytest.mark.parametrize("mixed_precision", ["fp16", "bf16"])
+def test_adaptive_preview_supports_mixed_precision_on_cpu(mixed_precision):
+    sample, _, _ = anima_train_utils.build_timestep_preview(
+        args_for("--adaptive_timestep_sampling", "--mixed_precision", mixed_precision))
+    timesteps = sample(32)
+    assert timesteps.dtype == torch.float32
+    assert timesteps.device.type == "cpu"
+    assert torch.isfinite(timesteps).all()
+    assert (timesteps >= 0).all() and (timesteps <= 1000).all()
+
+
+@pytest.mark.parametrize("mixed_precision", ["fp16", "bf16"])
+def test_uniform_preview_has_no_even_odd_rounding_comb(mixed_precision):
+    from library.timestep_visualization import timesteps_to_bin_indices
+    sample, _, _ = anima_train_utils.build_timestep_preview(args_for(
+        "--mixed_precision", mixed_precision, "--timestep_sampling", "uniform", "--show_timesteps_resolution", "8"))
+    torch.manual_seed(19)
+    bins = timesteps_to_bin_indices(sample(65536).float().numpy(), 1000)
+    interior = bins[(bins >= 512) & (bins < 998)]
+    even = (interior % 2 == 0).sum()
+    odd = (interior % 2 == 1).sum()
+    assert 0.9 < even / max(odd, 1) < 1.1
 
 
 def test_initial_adaptive_preview_is_labelled():

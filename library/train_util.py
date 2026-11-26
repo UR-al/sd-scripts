@@ -2180,7 +2180,9 @@ class BaseDataset(torch.utils.data.Dataset):
             for i, info in enumerate(tqdm(image_infos)):
                 subset = self.image_to_subset[info.image_key]
 
-                if info.latents_npz is not None:  # fine tuning dataset
+                # A disk path from an earlier jitter pass still needs validation
+                # for this pass's resolution and augmentation requirements.
+                if info.latents_npz is not None and not caching_strategy.cache_to_disk:
                     continue
 
                 # check disk cache exists and size of latents
@@ -3667,14 +3669,21 @@ class FineTuningDataset(BaseDataset):
                 # search npz if image_size is not given
                 npz_path = None
                 if image_size is None:
-                    abs_path_without_ext = os.path.normpath(os.path.splitext(abs_path)[0])
+                    image_dir = os.path.normcase(os.path.abspath(os.path.dirname(abs_path)))
+                    stem = os.path.splitext(os.path.basename(abs_path))[0]
+                    cache_name = (
+                        re.compile(re.escape(stem) + r"_[0-9]+x[0-9]+" + re.escape(strategy.cache_suffix))
+                        if strategy else None
+                    )
                     for candidate in npz_paths:
-                        if os.path.normpath(candidate).startswith(abs_path_without_ext):
+                        if (
+                            os.path.normcase(os.path.abspath(os.path.dirname(candidate))) == image_dir
+                            and cache_name.fullmatch(os.path.basename(candidate))
+                        ):
                             npz_path = candidate
                             break
                     if npz_path is not None:
-                        npz_paths.remove(npz_path)  # remove to avoid matching same file (share prefix)
-                        abs_path = npz_path
+                        npz_paths.remove(npz_path)
 
                 if caption is None:
                     caption = ""
@@ -3685,7 +3694,11 @@ class FineTuningDataset(BaseDataset):
                 if tags is not None and len(tags) > 0:
                     tags_list.append(tags)
 
-                image_info = ImageInfo(image_key, subset.num_repeats, caption, False, abs_path, subset.caption_dropout_rate)
+                image_info = ImageInfo(
+                    image_key=image_key, num_repeats=subset.num_repeats, caption=caption,
+                    is_reg=False, is_val=False, absolute_path=abs_path,
+                    caption_dropout_rate=subset.caption_dropout_rate,
+                )
                 image_info.resize_interpolation = (
                     subset.resize_interpolation if subset.resize_interpolation is not None else self.resize_interpolation
                 )
@@ -3696,9 +3709,12 @@ class FineTuningDataset(BaseDataset):
                 elif npz_path is not None:
                     # get image size from npz filename
                     w, h = strategy.get_image_size_from_disk_cache_path(abs_path, npz_path)
-                    image_info.image_size = (w, h)
-                    size_set_from_cache_filename += 1
-                    image_info.latents_npz = npz_path
+                    if w is not None and h is not None:
+                        image_info.image_size = (w, h)
+                        size_set_from_cache_filename += 1
+                    # Discovery supplies dimensions only. Keep the source image path
+                    # and let the normal cache pass validate every bucket/augmentation
+                    # and source signature, including when the source image is missing.
 
                 if self.skip_image_resolution is not None:
                     size = image_info.image_size
