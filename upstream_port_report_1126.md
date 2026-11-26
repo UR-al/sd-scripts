@@ -1,0 +1,18 @@
+# kohya upstream 수동 이식 보고서 (2026-11-26)
+
+작업 기준: `feat/upstream-port-1126`, `9b25b16c`. 지정 worktree 안에서만 수동 이식했으며 merge/cherry-pick/push를 사용하지 않았다.
+모든 Python 프로세스는 지정 `venv_t214`에서 `CUDA_VISIBLE_DEVICES=-1`, worktree의 `.upport-test-tmp`를 TEMP/TMP로 사용한다.
+실제 모델 로딩은 허용된 Qwen-Image VAE의 CPU 검증만 수행한다. 학습 및 실제 DiT/TE 로딩은 수행하지 않는다.
+
+## 1. Qwen-Image 2D VAE 및 공간 청크
+
+- 검토한 원본: `575da531`, `e408711f`, `cdf0187b`, `07a1bd49`, `4dbbd3b3`; 포크 차이 `797325cd`.
+- 새로운 2D VAE와 공식/ComfyUI 가중치 변환을 이식했다. temporal conv는 제외하고 causal kernel의 마지막 시간 슬라이스를 사용한다.
+- Anima network/full/ControlNet 학습 및 minimal inference 로더를 공통 dispatcher에 연결했다. `--qwen_image_vae_2d` 기본값은 false이며 기존 호출자도 3D 경로를 유지한다.
+- 포크 전용 `decode_to_pixels(..., fp32_unnormalize=True)`를 2D에도 구현하여 `--anima_sample_like_inference`를 보존했다.
+- upstream 최종 청크 diff의 출력 크기 공식만 적용하면 `chunk_size=2`, stride=2의 짧은 마지막 입력에서 여전히 kernel 오류가 재현된다. 초기 수정의 출력 행 기준 receptive field 계산을 사용하되 결과 crop/zero-fill 보정은 제거했다. 입력 청크 메모리 예산을 유지하고 실제 convolution 결과만 연결한다. 비활성 기본 경로는 원래 convolution과 같다.
+- TDD: 청크 크기/홀짝/stride 경계 36개 중 기존 코드에서 6개 실패, 최종 upstream 두 줄만 적용한 뒤 2개 실패를 확인하고 모두 통과시켰다. 2D 모듈 미구현 상태의 테스트 수집 실패도 확인했다.
+- 실제 가중치: `config_anima29.toml`의 `C:/sd-webui-forge-classic/models/VAE/qwen_image_vae.safetensors`. fp32 CPU, 256×384 및 세로형 512×128(chunk=16)을 동일 입력으로 비교했다. latent 최대 절대차 ≤1.79e-6, 동일 latent의 decode 최대 절대차 ≤1.98e-4. 허용오차 latent atol/rtol=2e-4, decode=3e-4. 파일 미존재 시 해당 테스트만 skip한다.
+- bf16 소형 VAE에서 fp32 역정규화 on/off, 4D/5D 입력의 디코드가 정확히 일치했다. 영상 입력 거절 및 옵션 기본값도 검사했다.
+- GPU 속도/VRAM 및 실제 GPU dtype별 수치는 미측정이며 별도 GPU 검증이 필요하다. upstream의 속도/VRAM 개선 수치를 이 포크의 실측값으로 주장하지 않는다.
+- 1그룹 검증: 신규 VAE 테스트 46개 + 기존 `test_anima_crossattn_like_inference.py` 23개 = **69 passed**, 41.37초.

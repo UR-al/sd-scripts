@@ -139,6 +139,10 @@ If loss becomes NaN, ensure you are using PyTorch version 2.5 or higher.
 
 **Note:** `--vae_chunk_size` and `--vae_disable_cache` are custom options in this repository to reduce memory usage of the Qwen-Image VAE.
 
+`--qwen_image_vae_2d` optionally uses an image-only 2D implementation with the same Qwen-Image VAE weights.
+The default remains the 3D VAE. It supports spatial chunking and `--anima_sample_like_inference`'s fp32 latent
+unnormalization. Temporal inputs with more than one frame and VAE tiling are not supported by the 2D implementation.
+
 <details>
 <summary>日本語</summary>
 
