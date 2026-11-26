@@ -46,3 +46,20 @@
 실행 전에 `ANIMA_CKPT_SKIP_PROBE=1`을 설정하면 `output_dir/anima_ckpt_skip_probe.rank{process_index}.jsonl`에 append한다(`output_dir` 미지정 시 현재 폴더). 각 행은 `tokens`, `k`, `max_allocated`(bytes), `reserved`(bytes, 종료 시점), `time`(seconds)를 기록한다. 각 마이크로스텝 시작에 synchronize/peak reset, backward 후 synchronize/기록을 수행한다. 플래그가 없으면 원래 훅 그대로이므로 probe의 per-step 분기·토큰 계산·CUDA 호출·시계·파일 I/O가 없다. CUDA 호출은 CPU 테스트에서 모킹했다.
 
 실측에서는 단별 피크와 device_used, alloc_retries, 손실/기울기, 첫 컴파일 비용을 확인해야 한다. probe의 동기화·JSONL I/O는 측정에 영향을 주므로 처리량 ABAB는 probe를 끈 조건에서도 비교해야 한다. 로그는 누적되므로 런별 output_dir을 구분한다. 설계의 단별 sweep과 채택 기준(피크 ≤23.3 GiB, device_used ≤30 GiB, retries 비증가, 중앙값 개선 >2.5%)은 이번 CPU 검증으로 입증되지 않았다.
+
+## 검토 반영 (11-26)
+
+- `assert_extra_args`의 skip 검증을 unsloth가 GC를 활성화하는 처리 뒤로 이동했다. GC=false + unsloth=true에서도 고정 N, 토큰 표와 N1/N2를 보존한다.
+- 고정 N이 표의 마지막 숫자 k보다 크면 인자 검증에서 ValueError를 낸다. N2의 `num_blocks//2` 등 모델 수에 의존하는 상한은 prepare에서 검사한다. N1=N2라 HALF 구간이 비어 있으면 실제 마지막 구간인 `N1:all`을 기준으로 한다.
+- k별 최초 안내는 INFO로 복구했다(위 최초 구현의 debug 안내 설명을 대체). 모델의 매 전환 로그는 DEBUG 그대로다. N1/N2 도움말은 이미 `--blocks_to_swap` 조합 거부를 명시하고 있었으며, 해당 옵션에 대해 “ignored”라고 안내하는 문구는 없었다.
+- 추가 회귀 6사례 모두 수정 전에 실패를 확인한 뒤 구현했다. 기능 테스트는 17 passed이며, 기존 테스트의 비교 조건은 완화하지 않았다. 변경 파일은 `anima_train_network.py`, `tests/test_anima_ckpt_skip_blocks.py`, 이 보고서다.
+- 같은 Python·CPU 전용 환경으로 세 묶음을 각각 새 프로세스에서 실행했다. 로그/XML은 `.gcskip-test-tmp/review-*`에 두고 커밋에서 제외한다. GPU 사용·실학습·push·워크트리 밖 파일 수정은 하지 않았다.
+
+| 재검증 묶음 | passed | failed | skipped |
+|---|---:|---:|---:|
+| skip_blocks / speedups / ckpt_reuse_review (각 17 / 11 / 30) | 58 | 0 | 0 |
+| 일반 회귀 14개 파일 | 984 | 2 | 0 |
+| block_compile / ckpt_reuse (통과 각 67 / 39) | 106 | 0 | 41 |
+| 재검증 합계 | 1148 | 2 | 41 |
+
+실패 2건은 위에서 기준 커밋 재현까지 확인한 `test_oft_output_rotation_matches_rebuilt_weight[case3-8]`, `[case3-256]`이며, 이번에도 같은 외부 LyCORIS `diag_oft.py:259`의 `.view()` 오류였다. 스킵 41건도 모두 기존 `no bf16 backward on this CPU` 조건이다. 새 실패는 없고 `git diff --check`도 통과했다.

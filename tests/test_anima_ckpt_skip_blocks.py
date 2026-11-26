@@ -42,6 +42,24 @@ def args_for(**kw):
                               cpu_offload_checkpointing=False), **kw})
 
 
+@pytest.mark.parametrize("options", [
+    ["--gradient_checkpointing_skip_blocks", "1", "--anima_ckpt_skip_blocks_by_tokens", "1024:all,4096:2"],
+    ["--gradient_checkpointing_skip_blocks", "1", "--anima_no_checkpoint_max_tokens", "1024",
+     "--anima_half_checkpoint_max_tokens", "4096"],
+])
+def test_unsloth_implied_checkpointing_preserves_skip_options(options, caplog):
+    import anima_train_network as atn
+
+    args = atn.setup_parser().parse_args(["--unsloth_offload_checkpointing"] + options)
+    assert not args.gradient_checkpointing
+    dataset = Namespace(verify_bucket_reso_steps=lambda steps: None)
+    atn.AnimaNetworkTrainer().assert_extra_args(args, dataset, None)
+    assert args.gradient_checkpointing
+    assert args.gradient_checkpointing_skip_blocks == 1
+    assert [atn.checkpoint_skip_for_tokens(args, t, False, 4) for t in (1024, 4096, 16384)] == [4, 2, 1]
+    assert "checkpoint skip options ignored" not in caplog.text
+
+
 def test_skip_selection_validation_and_parser(caplog):
     import anima_train_network as atn
 
@@ -79,6 +97,44 @@ def test_skip_selection_validation_and_parser(caplog):
     assert parsed.gradient_checkpointing_skip_blocks == 1 and parsed.anima_ckpt_skip_blocks_by_tokens == "1024:all"
 
 
+def test_fixed_skip_cannot_increase_above_numeric_table_tail():
+    import anima_train_network as atn
+
+    for spec, n in (("1024:all,4096:3", 20), ("1024:0", 1)):
+        with pytest.raises(ValueError, match="gradient_checkpointing_skip_blocks.*non-increasing"):
+            atn.validate_checkpoint_skip_args(args_for(gradient_checkpointing_skip_blocks=n,
+                                                       anima_ckpt_skip_blocks_by_tokens=spec))
+    for spec, n in (("1024:all,4096:3", 3), ("1024:all,4096:3", 0), ("1024:0", 0), ("1024:all", 20)):
+        atn.validate_checkpoint_skip_args(args_for(gradient_checkpointing_skip_blocks=n,
+                                                  anima_ckpt_skip_blocks_by_tokens=spec))
+
+
+@pytest.mark.parametrize("n1", [0, 1024])
+def test_prepare_bounds_fixed_skip_by_last_shorthand_tier(monkeypatch, n1):
+    import anima_train_network as atn
+
+    prepared, enabled = [], []
+    monkeypatch.setattr(atn.train_network.NetworkTrainer, "prepare_unet_with_accelerator",
+                        lambda self, args, accelerator, unet: prepared.append(unet) or unet)
+    model = Namespace(num_blocks=5, enable_gradient_checkpointing=lambda **kw: enabled.append(kw))
+    trainer = atn.AnimaNetworkTrainer()
+    trainer.is_swapping_blocks = trainer._use_unsloth_offload_checkpointing = False
+    args = args_for(gradient_checkpointing_skip_blocks=3, anima_no_checkpoint_max_tokens=n1,
+                    anima_half_checkpoint_max_tokens=4096)
+    atn.validate_checkpoint_skip_args(args)  # num_blocks unknown at this point
+    with pytest.raises(ValueError, match="gradient_checkpointing_skip_blocks.*non-increasing"):
+        trainer.prepare_unet_with_accelerator(args, None, model)
+    assert prepared == [] and enabled == []
+    args.gradient_checkpointing_skip_blocks = 2  # floor(5 / 2), inclusive
+    assert trainer.prepare_unet_with_accelerator(args, None, model) is model
+    assert model._anima_ckpt_skip == 2 and enabled[-1]["skip_blocks"] == 2
+    # With no active HALF band (N1 == N2), the last effective tier is N1:all.
+    args.anima_no_checkpoint_max_tokens = 4096
+    args.gradient_checkpointing_skip_blocks = 5
+    assert trainer.prepare_unet_with_accelerator(args, None, model) is model
+    assert enabled[-1]["skip_blocks"] == 5
+
+
 def test_switch_preserves_fallback_and_avoids_repeated_writes():
     from anima_train_network import apply_checkpointing_for_tokens
 
@@ -102,6 +158,34 @@ def test_switch_preserves_fallback_and_avoids_repeated_writes():
     fixed = args_for(gradient_checkpointing_skip_blocks=1)
     assert apply_checkpointing_for_tokens(m, fixed, 1024, False, False) == 1
     assert m.calls == 4  # fixed N is applied during prepare, never rewritten each step
+
+
+def test_skip_announcements_are_info_once_per_k_and_switches_stay_debug(monkeypatch, caplog):
+    import logging
+    import anima_train_network as atn
+
+    trainer = atn.AnimaNetworkTrainer()
+    trainer.is_swapping_blocks = trainer._use_unsloth_offload_checkpointing = False
+    # Stop after the checkpoint switch: no diffusion forward, weights or training needed.
+    result = object()
+    monkeypatch.setattr(trainer, "get_ileco_noise_pred_and_target", lambda *a, **kw: result)
+    model = anima_models.Anima(**{**TOY, "num_blocks": 4})
+    accelerator = Namespace(unwrap_model=lambda model: model)
+    args = args_for(ileco=True, gradient_checkpointing_skip_blocks=1,
+                    anima_ckpt_skip_blocks_by_tokens="1024:all,4096:2")
+    caplog.set_level(logging.DEBUG)
+    for grid in (64, 128, 256, 64, 64):
+        assert trainer.get_noise_pred_and_target(
+            args, accelerator, None, torch.zeros(1, 16, grid, grid), None, None, None,
+            model, None, torch.float32, True,
+        ) is result
+    announcements = [r for r in caplog.records if r.getMessage().startswith("checkpointed ")]
+    assert len(announcements) == 3
+    assert all(r.levelno == logging.INFO for r in announcements)
+    assert [r.getMessage().split(" for ")[0] for r in announcements] == [
+        "checkpointed 0/4 (last 4 kept)", "checkpointed 2/4 (last 2 kept)", "checkpointed 3/4 (last 1 kept)"]
+    switches = [r for r in caplog.records if r.getMessage().startswith("Anima: Gradient checkpointing enabled.")]
+    assert len(switches) == 4 and all(r.levelno == logging.DEBUG for r in switches)
 
 
 def test_prepare_reapplies_offloads_and_checks_bounds_before_accelerator(monkeypatch):

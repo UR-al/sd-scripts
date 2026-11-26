@@ -135,7 +135,10 @@ def validate_checkpoint_skip_args(args) -> None:
     spec = getattr(args, "anima_ckpt_skip_blocks_by_tokens", None)
     if spec and (n1 or n2):
         raise ValueError("--anima_ckpt_skip_blocks_by_tokens cannot be combined with N1/N2 checkpoint token limits")
-    _parse_ckpt_skip_table(spec)
+    table = _parse_ckpt_skip_table(spec)
+    if table and table[-1][1] != "all" and n > table[-1][1]:
+        raise ValueError(f"--gradient_checkpointing_skip_blocks ({n}) must be <= the last table skip count"
+                         f" ({table[-1][1]}) so skip counts stay non-increasing with tokens")
     if n or ckpt_skip_switching(args):
         if not args.gradient_checkpointing:
             logger.warning("Anima: checkpoint skip options ignored because --gradient_checkpointing is not enabled")
@@ -641,7 +644,6 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
             args.blocks_to_swap is None or args.blocks_to_swap == 0
         ) or not args.cpu_offload_checkpointing, "blocks_to_swap is not supported with cpu_offload_checkpointing"
 
-        validate_checkpoint_skip_args(args)
         for message in validate_micro_batch_args(args):  # --anima_micro_batch_max_tokens >= 0; row-coupling options
             logger.warning(message)
         micro_batch.validate_step_rows(args)  # --step_rows: accumulation 1, batch_loss_norm_rows 0 / N (processes: train())
@@ -664,6 +666,9 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
             assert (
                 args.blocks_to_swap is None or args.blocks_to_swap == 0
             ), "blocks_to_swap is not supported with unsloth_offload_checkpointing"
+
+        # Unsloth above implies gradient checkpointing; validate skips against that effective setting.
+        validate_checkpoint_skip_args(args)
 
         train_dataset_group.verify_bucket_reso_steps(16)  # WanVAE spatial downscale = 8 and patch size = 2
         if val_dataset_group is not None:
@@ -1635,8 +1640,8 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
                 table = _checkpoint_skip_table(args, m.num_blocks)
                 limit = next((limit for limit, _ in table if tokens <= limit), None)
                 band = f"≤{limit}" if limit is not None else f">{table[-1][0]}" if table else "all"
-                logger.debug("checkpointed %s/%s (last %s kept) for %s tokens (this micro-step: %s)",
-                             m.num_blocks - k, m.num_blocks, k, band, tokens)
+                logger.info("checkpointed %s/%s (last %s kept) for %s tokens (this micro-step: %s)",
+                            m.num_blocks - k, m.num_blocks, k, band, tokens)
 
         if args.ileco:
             return self.get_ileco_noise_pred_and_target(
@@ -2007,7 +2012,10 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
         if args.gradient_checkpointing:
             if not 0 <= n <= unet.num_blocks:
                 raise ValueError(f"--gradient_checkpointing_skip_blocks must be between 0 and {unet.num_blocks}, got {n}")
-            _checkpoint_skip_table(args, unet.num_blocks)
+            table = _checkpoint_skip_table(args, unet.num_blocks)
+            if table and n > table[-1][1]:
+                raise ValueError(f"--gradient_checkpointing_skip_blocks ({n}) must be <= the last token tier's skip count"
+                                 f" ({table[-1][1]}) so skip counts stay non-increasing with tokens")
             if self._use_unsloth_offload_checkpointing or n > 0 or ckpt_skip_switching(args):
                 unet.enable_gradient_checkpointing(cpu_offload=bool(getattr(args, "cpu_offload_checkpointing", False)),
                                                    unsloth_offload=self._use_unsloth_offload_checkpointing, skip_blocks=n)
