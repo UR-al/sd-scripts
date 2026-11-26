@@ -2259,12 +2259,15 @@ if __name__ == "__main__":
     # in train_network.py WITHOUT triggering the generic "Using Rectified Flow" log block.
     args._anima_model = True
 
-    prepare_anima_runtime(args)
-
-    if args.anima38_connector:
-        from library.anima38.trainer import make_anima38_trainer
-
-        trainer = make_anima38_trainer(AnimaNetworkTrainer)  # Qwen3.5-4B + Semantic Connector v2 conditioning
+    if args.show_timesteps:
+        anima_train_utils.show_timesteps(args)
     else:
-        trainer = AnimaNetworkTrainer()
-    trainer.train(args)
+        prepare_anima_runtime(args)
+
+        if args.anima38_connector:
+            from library.anima38.trainer import make_anima38_trainer
+
+            trainer = make_anima38_trainer(AnimaNetworkTrainer)  # Qwen3.5-4B + Semantic Connector v2 conditioning
+        else:
+            trainer = AnimaNetworkTrainer()
+        trainer.train(args)

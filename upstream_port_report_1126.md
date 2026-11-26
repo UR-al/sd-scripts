@@ -26,3 +26,13 @@
 - JSONL width/height를 image_size로 전달하고, FineTuning 쪽에도 미설정 캐시 strategy 가드를 넣었다. 트리아지에서 이미 있다고 본 가드는 DreamBooth 쪽에만 있어 FineTuning에서는 필요했다.
 - dataset debug는 conditioning 값이 None이면 masked_images로 넘어가며 둘 다 None이면 건너뛴다. GUI 경계만 대체하여 표시되는 픽셀과 우선순위를 검사했다.
 - TDD: 신규 12개 중 수정 전 9개 실패/3개 통과. 경로 문자열의 slash 표현 대신 같은 파일인지 비교하도록 신규 테스트를 바로잡았다. 최종 신규/관련 기존 테스트 **48 passed**, 9.20초. 기존 테스트 변경 없음.
+
+## 3. Anima --show_timesteps
+
+- 원본: `0c9a0528`, `8b1bfe3c`. 기존 MOSS용 공통 renderer를 사용하고 반올림 함수 및 upstream의 두 회귀 테스트를 이식했다.
+- Anima CLI에서 runtime 패치/모델 준비 전에 preview로 분기한다. 옵션이 없으면 기존 학습 분기 그대로다.
+- upstream의 단순 sampler 조합 대신 포크의 `timestep_presets.resolve/set_epoch`, `AdaptiveTimestepManager.sample_timesteps`, `flux_train_utils.get_noisy_model_input_and_timesteps(..., fixed_timesteps=..., is_train=True)`를 사용한다. 입력 해상도, mixed_precision/stream_fp32 timestep dtype, min-SNR loss weighting을 반영한다.
+- `--show_timesteps_epoch`로 scale_resume 이후 style 분포를 볼 수 있다. adaptive는 초기 상태 또는 `--resume` 아래 `adaptive_sampler_state.json`만 복구한다. zero latent에 조건부인 분포이며 미래의 학습된 분포/실제 데이터 전체 분포는 아니라는 점을 출력한다. DiT/TE/VAE와 학습 optimizer checkpoint를 로드하지 않는다.
+- iLECO/ADDifT 별도 경로와 TSM grouped routing은 모델 없는 preview에서 명시적으로 거절한다. 실제와 다른 일반 sampler 결과를 표시하지 않는다.
+- 기본 preview 100000개, `--show_timesteps_samples`로 수 조정 가능. CPU에서 console/image를 지원한다. 기존 학습의 샘플링 코드는 수정하지 않았다.
+- TDD: rounding 함수 미구현으로 수집 실패 확인, preview 구현 전 신규 15개 실패 확인. 최종 신규 23개 + 기존 preset 14개 = **37 passed**, 18.91초. 동일 seed로 실제 noising 함수 및 복구된 adaptive sampler와 정확 일치, CLI 조기 종료를 검증했다.

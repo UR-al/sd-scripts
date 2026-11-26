@@ -143,6 +143,14 @@ If loss becomes NaN, ensure you are using PyTorch version 2.5 or higher.
 The default remains the 3D VAE. It supports spatial chunking and `--anima_sample_like_inference`'s fp32 latent
 unnormalization. Temporal inputs with more than one frame and VAE tiling are not supported by the 2D implementation.
 
+Use `--show_timesteps console` (or `image`) to preview timestep sampling and loss weighting on CPU without loading
+DiT, TE, or VAE. `--show_timesteps_resolution H,W` controls resolution-dependent sampling, and
+`--show_timesteps_epoch N` includes the fork's `scale_resume` stage. `--show_timesteps_samples` defaults to 100000.
+The preview uses the fork's presets, adaptive sampler and noising function, including the timestep dtype and min-SNR
+loss weighting. Adaptive previews use zero latents and either the initial sampler or its local JSON state under
+`--resume`; they do not predict future learned distributions. iLECO/ADDifT and TSM grouped routing are explicitly
+rejected by this preview because they require separate sampling paths or a routing plan.
+
 <details>
 <summary>日本語</summary>
 
