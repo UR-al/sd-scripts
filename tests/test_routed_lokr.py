@@ -5,7 +5,7 @@ Covers all 7 verification items from `routed_lokr_impl_brief_1126.md`:
 2. Unselected experts have `p.grad is None` (strictly None, including DoRA deltas) + CAME parameter-group step isolation
    (inactive groups keep `step` unincremented, empty state, zero weight decay, zero momentum drift).
 3. `B=1` vs mixed `B>1` forward output & backward gradient parity + `micro_batch.split_batch` routing split + fp64 DoRA math.
-4. `--anima_block_compile` trace integrity (0 graph breaks, eager/compiled parity with GC, hoisted expert cache,
+4. `--anima_block_compile` trace integrity (0 graph breaks, eager/compiled parity with full/partial/no GC, hoisted expert cache,
    mixed-batch eager skip, and automatic disable of `anima_ckpt_nograd_merged` / `anima_ckpt_reuse_attn`).
 5. Save / load / `routed_lokr_export.py` (`bake-point` & `slider-bundle` + `resolve_era_slider`) round-trip error bounds.
 6. Caption trigger parser & dataset resolver: 0/2+ trigger startup errors with file path, `strip_trigger=True/False`,
@@ -649,7 +649,8 @@ def _toy_anima_inputs(batch=1, h=8, w=8, seed=1):
 
 
 @pytest.mark.parametrize("expert_algo", ["lokr", "lora"])
-def test_anima_block_compile_zero_breaks_and_eager_parity(expert_algo):
+@pytest.mark.parametrize("skip_blocks", [0, 1, 2])
+def test_anima_block_compile_zero_breaks_and_eager_parity(expert_algo, skip_blocks):
     # 1) Zero graph breaks check on Block._forward via torch._dynamo.explain
     unet_exp, net_exp = _build_toy_anima_routed(expert_algo=expert_algo, block_compile=True, seed=0)
     laf.prime_module_caches(net_exp)
@@ -666,11 +667,15 @@ def test_anima_block_compile_zero_breaks_and_eager_parity(expert_algo):
     assert explanation.graph_count == 1
     laf.clear_route_experts(net_exp)
 
-    # 2) Full 2-Block DiT eager vs compiled forward+backward parity (with gradient checkpointing)
+    # 2) Full 2-Block DiT eager vs compiled forward+backward parity. Check default full GC,
+    # one tail block skipped, and all blocks skipped while routing changes between forwards.
     unet_e, net_e = _build_toy_anima_routed(expert_algo=expert_algo, block_compile=False, seed=4)
     unet_c, net_c = _build_toy_anima_routed(expert_algo=expert_algo, block_compile=True, seed=4)
-    unet_e.enable_gradient_checkpointing()
-    unet_c.enable_gradient_checkpointing()
+    unet_e.enable_gradient_checkpointing(skip_blocks=skip_blocks)
+    unet_c.enable_gradient_checkpointing(skip_blocks=skip_blocks)
+    expected_gc = [True] * (2 - skip_blocks) + [False] * skip_blocks
+    assert [block.gradient_checkpointing for block in unet_e.blocks] == expected_gc
+    assert [block.gradient_checkpointing for block in unet_c.blocks] == expected_gc
 
     bands = bc.plan_bands([16, 36], "union")
     laf.prime_module_caches(net_c)

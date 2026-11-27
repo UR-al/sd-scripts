@@ -38,8 +38,8 @@ from tests import test_anima_block_compile as T
 torch.set_num_threads(4)
 
 GRIDS = {16: (8, 8), 24: (8, 12), 36: (12, 12), 64: (16, 16)}  # toy tokens -> latent grid (patch 2)
-# one accumulation = 3 micro-steps; the tiers of 3 optimizer steps (<= 16 tokens: no checkpointing, <= 36: every other
-# Block, above: every Block - the trainer's --anima_no_checkpoint_max_tokens / --anima_half_checkpoint_max_tokens)
+# one accumulation = 3 micro-steps; the tiers of 3 optimizer steps (<= 16 tokens: no checkpointing, <= 36: first half of the
+# Blocks, above: every Block - the trainer's --anima_no_checkpoint_max_tokens / --anima_half_checkpoint_max_tokens)
 TIERS = (64, 16, 36, 24, 64, 16, 36, 64, 64)
 CKPT_ARGS = argparse.Namespace(gradient_checkpointing=True, anima_no_checkpoint_max_tokens=16,
                                anima_half_checkpoint_max_tokens=36, cpu_offload_checkpointing=False)
@@ -294,7 +294,7 @@ def test_came_training_matches_the_plain_checkpoint(layers, compiled, came_cls, 
     rebuild per cached module and optimizer step at most (the cache is not rebuilt per micro-step)."""
     opt = lambda params: make_came(came_cls, params)  # noqa: E731
     ref = simulate(monkeypatch, (False, False), make_opt=opt, compiled=compiled)
-    assert not torch.equal(ref[0][0], ref[0][3]) and ref[2]["modes"][:3] == ["all", "none", "half"], ref[2]["modes"]
+    assert not torch.equal(ref[0][0], ref[0][3]) and ref[2]["modes"][:3] == [0, 4, 2], ref[2]["modes"]
     new = simulate(monkeypatch, (True, True), make_opt=opt, invalidate=layers, compiled=compiled)
     assert_same_run(ref, new, f"CAME, invalidation by {layers}, compiled={compiled}")
     extras = new[2]
@@ -439,7 +439,7 @@ def test_resume_like_load_state_dict_between_steps(came_cls, monkeypatch):
         if i == 0:
             snapshot.update({k: v.detach().clone() for k, v in net.state_dict().items()})
         if i == 3:  # mid-accumulation of the second optimizer step (the next micro-step checkpoints every Block): the
-            net.load_state_dict(snapshot)  # even-indexed Blocks' cached weights were built for other values
+            net.load_state_dict(snapshot)  # first-half Blocks' cached weights were built for other values
 
     opt = lambda params: make_came(came_cls, params)  # noqa: E731
     ref = simulate(monkeypatch, (False, False), make_opt=opt, between=between)

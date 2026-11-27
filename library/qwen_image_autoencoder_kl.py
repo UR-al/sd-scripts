@@ -128,65 +128,36 @@ class ChunkedConv2d(nn.Conv2d):
         self.padding = (0, 0)  # We handle padding manually in forward
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # If chunking is not needed, process normally. We chunk only along height dimension.
-        if (
-            self.spatial_chunk_size is None
-            or x.shape[2] <= self.spatial_chunk_size + self.kernel_size[0] + self.spatial_chunk_size // 4
-        ):
-            self.padding = self.original_padding
-            x = super().forward(x)
-            self.padding = (0, 0)
-            return x
+        # Preserve the unchunked convolution exactly. Derive each chunk from its
+        # output rows so even a short tail has a full kernel's receptive field.
+        # Unlike the upstream intermediate fix, never crop/pad convolution results.
+        chunk_size = self.spatial_chunk_size
+        if chunk_size is None or chunk_size <= 0 or x.shape[2] <= chunk_size:
+            return F.conv2d(x, self.weight, self.bias, self.stride, self.original_padding)
 
-        # Process input in chunks to reduce memory usage
-        org_shape = x.shape
+        height, width = x.shape[-2:]
+        kh, kw = self.kernel_size
+        sh, sw = self.stride
+        ph, pw = self.original_padding
+        out_h = (height + 2 * ph - kh) // sh + 1
+        out_w = (width + 2 * pw - kw) // sw + 1
+        if out_h <= 0 or out_w <= 0:
+            return F.conv2d(x, self.weight, self.bias, self.stride, self.original_padding)
 
-        # If kernel size is not 1, we need to use overlapping chunks
-        overlap = self.kernel_size[0] // 2  # 1 for kernel size 3
-        if self.original_padding[0] == 0:
-            overlap = 0
-
-        # If stride > 1, QwenImageVAE pads manually with zeros before convolution, so we do not need to consider it here
-        y_height = org_shape[2] // self.stride[0]
-        y_width = org_shape[3] // self.stride[1]
-        y = torch.zeros((org_shape[0], self.out_channels, y_height, y_width), dtype=x.dtype, device=x.device)
-        yi = 0
-        i = 0
-        while i < org_shape[2]:
-            si = i if i == 0 else i - overlap
-            ei = i + self.spatial_chunk_size + overlap + self.stride[0] - 1
-
-            # Check last chunk. If remaining part is small, include it in last chunk
-            if ei > org_shape[2] or ei + self.spatial_chunk_size // 4 > org_shape[2]:
-                ei = org_shape[2]
-
-            chunk = x[:, :, si:ei, :]
-
-            # Pad chunk if needed: This is as the original Conv2d with padding
-            if i == 0 and overlap > 0:  # First chunk
-                # Pad except bottom
-                chunk = torch.nn.functional.pad(chunk, (overlap, overlap, overlap, 0), mode="constant", value=0)
-            elif ei == org_shape[2] and overlap > 0:  # Last chunk
-                # Pad except top
-                chunk = torch.nn.functional.pad(chunk, (overlap, overlap, 0, overlap), mode="constant", value=0)
-            elif overlap > 0:  # Middle chunks
-                # Pad left and right only
-                chunk = torch.nn.functional.pad(chunk, (overlap, overlap), mode="constant", value=0)
-
-            # print(f"Processing chunk: org_shape={org_shape}, si={si}, ei={ei}, chunk.shape={chunk.shape}, overlap={overlap}")
+        # Keep the input-row memory budget of the original implementation.
+        rows = max(1, int(chunk_size) // sh)
+        out = None
+        for y0 in range(0, out_h, rows):
+            y1 = min(y0 + rows, out_h)
+            in0 = y0 * sh - ph
+            in1 = (y1 - 1) * sh - ph + kh
+            chunk = x[:, :, max(0, in0):min(height, in1), :]
+            chunk = F.pad(chunk, (pw, pw, max(0, -in0), max(0, in1 - height)))
             chunk = super().forward(chunk)
-            # print(f"  -> chunk after conv shape: {chunk.shape}")
-            y[:, :, yi : yi + chunk.shape[2], :] = chunk
-            yi += chunk.shape[2]
-            del chunk
-
-            if ei == org_shape[2]:
-                break
-            i += self.spatial_chunk_size
-
-        assert yi == y_height, f"yi={yi}, y_height={y_height}"
-
-        return y
+            if out is None:
+                out = chunk.new_empty((x.shape[0], self.out_channels, out_h, out_w))
+            out[:, :, y0:y1, :] = chunk
+        return out
 
 
 class QwenImageCausalConv3d(nn.Conv3d):

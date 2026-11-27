@@ -3,6 +3,7 @@
 import argparse
 import contextlib
 import gc
+import json
 import math
 import os
 import time
@@ -138,6 +139,36 @@ def add_anima_training_arguments(parser: argparse.ArgumentParser):
         help="Disable internal VAE caching mechanism to reduce memory usage. Encoding / decoding will also be faster, but this differs from official behavior."
         + " / VAEのメモリ使用量を減らすために内部のキャッシュ機構を無効にします。エンコード/デコードも速くなりますが、公式の動作とは異なります。",
     )
+    parser.add_argument(
+        "--qwen_image_vae_2d",
+        action="store_true",
+        help="Use the image-only 2D Qwen-Image VAE, converting official weights on load. Default: 3D VAE.",
+    )
+    parser.add_argument("--show_timesteps", choices=["console", "image"], default=None,
+                        help="Preview the Anima timestep distribution on CPU and exit without loading training models")
+    parser.add_argument("--show_timesteps_resolution", default="1024",
+                        help="Preview image resolution: H or H,W pixels (VAE compression 8)")
+    parser.add_argument("--show_timesteps_epoch", type=int, default=None,
+                        help="Preview this 1-based epoch, including the scale_resume preset")
+    parser.add_argument("--show_timesteps_samples", type=int, default=100000,
+                        help="Number of samples for the timestep preview (default: 100000)")
+
+
+def load_qwen_image_vae(args, device="cpu", disable_mmap: bool = True):
+    """Dispatch only the VAE implementation; retain the fork's loading options."""
+    if getattr(args, "qwen_image_vae_2d", False):
+        from library import qwen_image_autoencoder_kl_2d as vae_module
+
+        logger.info("Using image-only Qwen-Image 2D VAE")
+    else:
+        vae_module = qwen_image_autoencoder_kl
+    return vae_module.load_vae(
+        args.vae,
+        device=device,
+        disable_mmap=disable_mmap,
+        spatial_chunk_size=args.vae_chunk_size,
+        disable_cache=args.vae_disable_cache,
+    )
 
 
 # Loss weighting
@@ -158,6 +189,107 @@ def compute_loss_weighting_for_anima(weighting_scheme: str, sigmas: torch.Tensor
     else:
         weighting = torch.ones_like(sigmas)
     return weighting
+
+
+def build_timestep_preview(args):
+    """Build CPU sampling/weighting callables from the fork's training implementations.
+
+    Adaptive previews are conditional on zero latents, using the initial sampler
+    or only its JSON state from --resume. They cannot predict its future updates.
+    """
+    from library import flux_train_utils, sd3_train_utils
+    from library.adaptive_timestep_sampler import AdaptiveTimestepManager
+    from library.custom_train_functions import apply_snr_weight_for_flow_matching
+
+    if getattr(args, "ileco", False) or getattr(args, "addift", False):
+        raise ValueError("--show_timesteps does not support the separate iLECO/ADDifT sampling paths")
+    network_args = dict(item.split("=", 1) for item in (getattr(args, "network_args", None) or []) if "=" in item)
+    if network_args.get("tsm_grouped_accumulation", "false").lower() in ("true", "1", "yes"):
+        raise ValueError("--show_timesteps cannot preview TSM grouped accumulation without its routing plan")
+
+    timestep_presets.resolve(args)
+    epoch = getattr(args, "show_timesteps_epoch", None)
+    if epoch is not None:
+        if epoch < 1:
+            raise ValueError("--show_timesteps_epoch must be >= 1")
+        timestep_presets.set_epoch(args, epoch)
+    resolution = str(getattr(args, "show_timesteps_resolution", "1024"))
+    try:
+        sizes = [int(value.strip()) for value in resolution.split(",")]
+    except ValueError:
+        raise ValueError("--show_timesteps_resolution must be H or H,W pixels") from None
+    if len(sizes) not in (1, 2) or any(value < 8 or value % 8 for value in sizes):
+        raise ValueError("--show_timesteps_resolution must be H or H,W, positive multiples of 8")
+    h, w = (sizes * 2 if len(sizes) == 1 else sizes)
+    h, w = h // 8, w // 8
+    device = torch.device("cpu")
+    # CPU Beta sampling does not support half precision. Sampling in float32
+    # also prevents quantization from creating even/odd histogram artifacts.
+    preview_dtype = torch.float32
+    scheduler = sd3_train_utils.FlowMatchEulerDiscreteScheduler(num_train_timesteps=1000, shift=args.discrete_flow_shift)
+    adaptive = None
+    adaptive_info = ""
+    if getattr(args, "adaptive_timestep_sampling", False):
+        adaptive = AdaptiveTimestepManager(
+            noise_scheduler=scheduler, device=device, dtype=preview_dtype, model_type="flow_matching",
+            hidden_channels=args.adaptive_sampler_hidden_channels, hidden_depth=args.adaptive_sampler_hidden_depth,
+            min_timestep=0 if args.min_timestep is None else args.min_timestep, max_timestep=args.max_timestep,
+        )
+        adaptive_info = "; adaptive=initial sampler, conditional on zero latents (no training updates)"
+        if getattr(args, "resume", None):
+            state_path = os.path.join(args.resume, "adaptive_sampler_state.json")
+            if not os.path.isfile(state_path):
+                raise ValueError(f"Cannot preview resumed adaptive sampler: missing local {state_path}")
+            with open(state_path, encoding="utf-8") as stream:
+                state = json.load(stream)
+            # Match NetworkTrainer's resume hook; no DiT, TE or optimizer checkpoint is read.
+            state["sampler_network"] = {k: torch.tensor(v) for k, v in state["sampler_network"].items()}
+            adaptive.load_state_dict(state)
+            adaptive_info = "; adaptive=restored sampler, conditional on zero latents (no training updates)"
+
+    @torch.no_grad()
+    def sample_timesteps(batch_size):
+        latents = torch.zeros(batch_size, 16, h, w, device=device, dtype=preview_dtype)
+        fixed = adaptive.sample_timesteps(latents, 1000) if adaptive is not None else None
+        # These are the same manager -> fixed_timesteps -> noising calls used by
+        # AnimaNetworkTrainer.get_noise_pred_and_target, including sampling precedence.
+        _, timesteps, _ = flux_train_utils.get_noisy_model_input_and_timesteps(
+            args, scheduler, latents, torch.ones_like(latents), device, preview_dtype,
+            fixed_timesteps=fixed, is_train=True,
+        )
+        return timesteps
+
+    def compute_weighting(timesteps):
+        sigmas = timesteps / 1000
+        weighting = compute_loss_weighting_for_anima(args.weighting_scheme, sigmas)
+        if getattr(args, "min_snr_gamma", None):
+            weighting = apply_snr_weight_for_flow_matching(weighting, sigmas, args.min_snr_gamma,
+                                                           soft=bool(getattr(args, "min_snr_gamma_soft", False)))
+        return weighting
+
+    shift_info = "applied" if args.timestep_sampling in ("sigma", "shift") else "ignored by this sampling mode"
+    if adaptive is not None:
+        shift_info = "ignored: adaptive sampler supplies fixed timesteps"
+    header = (f"Anima timestep distribution: timestep_sampling={args.timestep_sampling}, {timestep_presets.describe(args)}, "
+              f"discrete_flow_shift={args.discrete_flow_shift} ({shift_info}), resolution={resolution}, preview dtype={preview_dtype}")
+    if epoch is not None:
+        header += f", epoch={epoch}, active preset={timestep_presets.active_sigmoid_preset(args)}"
+    header += adaptive_info
+    return sample_timesteps, compute_weighting, header
+
+
+def show_timesteps(args, n_try=None):
+    from library import timestep_visualization
+
+    n_try = getattr(args, "show_timesteps_samples", 100000) if n_try is None else n_try
+    if n_try < 1:
+        raise ValueError("--show_timesteps_samples must be positive")
+    if getattr(args, "seed", None) is not None:
+        torch.manual_seed(args.seed)
+    sample, weighting, header = build_timestep_preview(args)
+    timestep_visualization.show_timestep_distribution(
+        args.show_timesteps, sample, weighting, n_try=n_try, batch_size=min(64, n_try), header=header,
+    )
 
 
 # Parameter groups (6 groups with separate LRs)

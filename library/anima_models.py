@@ -4,6 +4,7 @@
 import contextlib
 import math
 import re
+from collections import OrderedDict
 from typing import Any, Optional, Tuple
 
 import torch
@@ -615,6 +616,8 @@ class VideoPositionEmb(nn.Module):
 
 
 class VideoRopePosition3DEmb(VideoPositionEmb):
+    COS_SIN_CACHE_MAXSIZE = 4  # 2048^2 bucket: 16 MiB per entry -> <= 64 MiB
+
     """3D Rotary Position Embedding for video (T, H, W) dimensions."""
 
     def __init__(
@@ -660,7 +663,9 @@ class VideoRopePosition3DEmb(VideoPositionEmb):
         self.h_ntk_factor = h_extrapolation_ratio ** (dim_h / (dim_h - 2))
         self.w_ntk_factor = w_extrapolation_ratio ** (dim_w / (dim_w - 2))
         self.t_ntk_factor = t_extrapolation_ratio ** (dim_t / (dim_t - 2))
-        self._cos_sin_cache: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+        # 11-27: bounded LRU. An unbounded dict kept fp32 cos/sin for every bucket shape on the GPU (1,036 buckets = ~8 GiB
+        # on a ~1,000-bucket dataset -> WDDM spill, 2x slower steps). Evicted entries are recomputed identically.
+        self._cos_sin_cache: "OrderedDict[tuple, tuple[torch.Tensor, torch.Tensor]]" = OrderedDict()
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
@@ -691,6 +696,7 @@ class VideoRopePosition3DEmb(VideoPositionEmb):
                 key = self._cache_key(T, H, W, fps)
                 cached = self._cos_sin_cache.get(key)
                 if cached is not None:
+                    self._cos_sin_cache.move_to_end(key)
                     return cached
 
         h_ntk_factor = h_ntk_factor if h_ntk_factor is not None else self.h_ntk_factor
@@ -755,6 +761,9 @@ class VideoRopePosition3DEmb(VideoPositionEmb):
             ):
                 key = self._cache_key(T, H, W, fps)
                 self._cos_sin_cache[key] = result
+                self._cos_sin_cache.move_to_end(key)
+                while len(self._cos_sin_cache) > self.COS_SIN_CACHE_MAXSIZE:
+                    self._cos_sin_cache.popitem(last=False)
 
         return result
 
@@ -1470,9 +1479,21 @@ class Anima(nn.Module):
         self.final_layer.init_weights()
         self.t_embedding_norm.reset_parameters()
 
-    def enable_gradient_checkpointing(self, cpu_offload: bool = False, unsloth_offload: bool = False):
-        for block in self.blocks:
-            block.enable_gradient_checkpointing(cpu_offload=cpu_offload, unsloth_offload=unsloth_offload)
+    def enable_gradient_checkpointing(self, cpu_offload: bool = False, unsloth_offload: bool = False, skip_blocks: int = 0):
+        """Keep the last skip_blocks blocks' activations instead of recomputing them in backward."""
+        if not 0 <= skip_blocks <= self.num_blocks:
+            raise ValueError(f"skip_blocks must be between 0 and {self.num_blocks} (the number of blocks), got {skip_blocks}")
+        num_checkpointed = self.num_blocks - skip_blocks
+        for i, block in enumerate(self.blocks):
+            if i < num_checkpointed:
+                block.enable_gradient_checkpointing(cpu_offload=cpu_offload, unsloth_offload=unsloth_offload)
+            else:
+                block.disable_gradient_checkpointing()
+        self._ckpt_skip_blocks = skip_blocks
+        logger.debug(
+            "Anima: Gradient checkpointing enabled. cpu_offload: %s, unsloth_offload: %s, checkpointed blocks: %s/%s",
+            cpu_offload, unsloth_offload, num_checkpointed, self.num_blocks,
+        )
 
     def disable_gradient_checkpointing(self):
         for block in self.blocks:

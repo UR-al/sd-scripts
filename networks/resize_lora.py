@@ -19,6 +19,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 MIN_SV = 1e-6
+SVD_METHODS = ("merged", "qr")
 
 LORA_DOWN_UP_FORMATS = [
     ("lora_down", "lora_up"),  # sd-scripts LoRA
@@ -160,6 +161,48 @@ def merge_linear(lora_down, lora_up, device):
     return weight
 
 
+def orthonormal_complement_rows(Vh, num_rows, seed=0):
+    """Deterministic nonzero down rows for training after a rank increase."""
+    generator = torch.Generator(device="cpu").manual_seed(seed)
+    G = torch.randn(num_rows, Vh.shape[1], generator=generator, dtype=torch.float64)
+    Vh64 = Vh.to("cpu", torch.float64)
+    for _ in range(2):
+        G = G - (G @ Vh64.T) @ Vh64
+    Q, _ = torch.linalg.qr(G.T)
+    return Q.T.to(Vh.device, Vh.dtype)
+
+
+def svd_qr(lora_down, lora_up, lora_rank, device):
+    """Exact SVD via QR without allocating the full up @ down product."""
+    lora_down, lora_up = lora_down.to(device), lora_up.to(device)
+    Q, R = torch.linalg.qr(lora_up)
+    U, S, Vh = torch.linalg.svd(R @ lora_down, full_matrices=False)
+    U = Q @ U
+    num_pad = min(lora_rank, Vh.shape[1]) - len(S)
+    if num_pad > 0:
+        U = torch.cat([U, U.new_zeros(U.shape[0], num_pad)], dim=1)
+        S = torch.cat([S, S.new_zeros(num_pad)])
+        Vh = torch.cat([Vh, orthonormal_complement_rows(Vh, num_pad)], dim=0)
+    return U, S, Vh
+
+
+def extract_lora_qr(lora_down, lora_up, rank, dynamic_method, dynamic_param, device, scale=1):
+    conv = lora_down.ndim == 4
+    if lora_down.ndim not in (2, 4) or lora_up.ndim != lora_down.ndim or lora_up.shape[1] != lora_down.shape[0]:
+        raise ValueError("QR resize requires matching linear or convolutional LoRA up/down factors")
+    if conv and (lora_up.shape[2:] != (1, 1) or lora_down.shape[2] != lora_down.shape[3]):
+        raise ValueError("QR resize requires a square down kernel and a 1x1 up kernel")
+    if rank < 1:
+        raise ValueError("QR resize rank must be positive")
+    U, S, Vh = svd_qr(lora_down.flatten(1), lora_up.flatten(1), rank, device)
+    params = rank_resize(S, min(rank, len(S)), dynamic_method, dynamic_param, scale)
+    rank = params["new_rank"]
+    down = Vh[:rank].reshape(rank, *lora_down.shape[1:])
+    up = (U[:, :rank] * S[:rank]).reshape(lora_up.shape[0], rank, *((1, 1) if conv else ()))
+    params.update(lora_down=down.cpu(), lora_up=up.cpu())
+    return params
+
+
 # Calculate new rank
 
 
@@ -209,7 +252,10 @@ def rank_resize(S, rank, dynamic_method, dynamic_param, scale=1):
     return param_dict
 
 
-def resize_lora_model(lora_sd, new_rank, new_conv_rank, save_dtype, device, dynamic_method, dynamic_param, verbose, svd_lowrank_niter=2):
+def resize_lora_model(lora_sd, new_rank, new_conv_rank, save_dtype, device, dynamic_method, dynamic_param, verbose,
+                      svd_lowrank_niter=2, svd_method="merged"):
+    if svd_method not in SVD_METHODS:
+        raise ValueError(f"Unknown svd_method: {svd_method}, must be one of {SVD_METHODS}")
     max_old_rank = None
     new_alpha = None
     fro_list = []
@@ -270,7 +316,11 @@ def resize_lora_model(lora_sd, new_rank, new_conv_rank, save_dtype, device, dyna
                 else:
                     scale = lora_alpha / old_rank
 
-                if conv2d:
+                if svd_method == "qr":
+                    param_dict = extract_lora_qr(lora_down_weight, lora_up_weight,
+                                                 new_conv_rank if conv2d else new_rank,
+                                                 dynamic_method, dynamic_param, device, scale)
+                elif conv2d:
                     full_weight_matrix = merge_conv(lora_down_weight, lora_up_weight, device)
                     param_dict = extract_conv(full_weight_matrix, new_conv_rank, dynamic_method, dynamic_param, device, scale, svd_lowrank_niter)
                 else:
@@ -343,7 +393,8 @@ def resize(args):
 
     logger.info("Resizing Lora...")
     state_dict, old_dim, new_alpha = resize_lora_model(
-        lora_sd, args.new_rank, args.new_conv_rank, save_dtype, args.device, args.dynamic_method, args.dynamic_param, args.verbose, args.svd_lowrank_niter
+        lora_sd, args.new_rank, args.new_conv_rank, save_dtype, args.device, args.dynamic_method, args.dynamic_param,
+        args.verbose, args.svd_lowrank_niter, getattr(args, "svd_method", "merged")
     )
 
     # update metadata
@@ -429,6 +480,9 @@ def setup_parser() -> argparse.ArgumentParser:
         " / 大行列(2048次元超)に対するsvd_lowrankの反復回数。0で無効化し完全SVDを使用",
     )
 
+    parser.add_argument("--svd_method", choices=SVD_METHODS, default="merged",
+                        help="merged: original SVD/low-rank SVD (default); qr: exact SVD without merging up @ down. "
+                             "--svd_lowrank_niter is ignored with qr.")
     return parser
 
 

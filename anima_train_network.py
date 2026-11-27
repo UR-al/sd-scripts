@@ -3,6 +3,9 @@
 import argparse
 import json
 import os
+import time
+from functools import lru_cache
+from collections import OrderedDict
 from typing import Any, Optional, Union
 
 import numpy as np
@@ -69,7 +72,44 @@ def micro_step_tokens(latents: torch.Tensor, patch: int) -> int:
 
 
 # Per-micro-step gradient checkpointing modes of the DiT Blocks (apply_checkpointing_for_tokens).
-CKPT_NONE, CKPT_HALF, CKPT_ALL = "none", "half", "all"
+CKPT_NONE, CKPT_PARTIAL, CKPT_ALL = "none", "partial", "all"
+CKPT_HALF = CKPT_PARTIAL  # compatibility name for the N2 shorthand
+
+
+@lru_cache(maxsize=32)
+def _parse_ckpt_skip_table(spec):
+    """Validate syntax/order before the model's block count is available; retain symbolic 'all'."""
+    if spec is None or spec == "":
+        return ()
+    rows = []
+    previous_tokens, previous_k = 0, "all"
+    try:
+        for entry in spec.split(","):
+            limit, value = (part.strip() for part in entry.split(":"))
+            if not limit.isdecimal() or not (value == "all" or value.isdecimal()):
+                raise ValueError
+            tokens = int(limit)
+            k = "all" if value == "all" else int(value)
+            # Ordering involving symbolic 'all' is checked after resolving the model's block count.
+            if tokens <= previous_tokens or (k != "all" and previous_k != "all" and k > previous_k):
+                raise ValueError
+            rows.append((tokens, k))
+            previous_tokens, previous_k = tokens, k
+    except (ValueError, AttributeError):
+        raise ValueError("--anima_ckpt_skip_blocks_by_tokens requires positive ascending token limits and"
+                         " non-increasing nonnegative skip counts (or all): e.g. 1024:all,4096:12,9216:3") from None
+    return tuple(rows)
+
+
+@lru_cache(maxsize=32)
+def parse_ckpt_skip_table(spec, num_blocks) -> tuple[tuple[int, int], ...]:
+    """Resolve 'all' and validate every skip count against the loaded model."""
+    rows = tuple((tokens, num_blocks if k == "all" else k) for tokens, k in _parse_ckpt_skip_table(spec))
+    if any(k > num_blocks for _, k in rows):
+        raise ValueError(f"--anima_ckpt_skip_blocks_by_tokens: k must be <= num_blocks ({num_blocks})")
+    if any(right[1] > left[1] for left, right in zip(rows, rows[1:])):
+        raise ValueError("--anima_ckpt_skip_blocks_by_tokens: skip counts must be non-increasing")
+    return rows
 
 
 def checkpoint_token_limits(args) -> tuple[int, int]:
@@ -79,17 +119,59 @@ def checkpoint_token_limits(args) -> tuple[int, int]:
     return max(n1, 0), max(n2, 0)
 
 
-def validate_checkpoint_token_limits(args) -> None:
-    """Both set and N2 < N1: the half band N1 < tokens <= N2 is empty and the two were most likely swapped - refuse."""
+def ckpt_skip_switching(args) -> bool:
+    """Only token tables / their N1/N2 shorthands need per-micro-step switching."""
+    return bool(getattr(args, "anima_ckpt_skip_blocks_by_tokens", None) or any(checkpoint_token_limits(args)))
+
+
+def validate_checkpoint_skip_args(args) -> None:
+    """Validate before loading weights; model-dependent bounds are checked in prepare."""
+    n = int(getattr(args, "gradient_checkpointing_skip_blocks", 0) or 0)
+    if n < 0:
+        raise ValueError("--gradient_checkpointing_skip_blocks must be >= 0")
     n1, n2 = checkpoint_token_limits(args)
     if n1 and n2 and n2 < n1:
-        raise ValueError(
-            f"--anima_half_checkpoint_max_tokens ({n2}) must be >= --anima_no_checkpoint_max_tokens ({n1}): micro-steps"
-            f" of <= {n1} DiT tokens run without checkpointing, {n1} < tokens <= N2 with every other Block checkpointed,"
-            f" above N2 with all Blocks checkpointed"
-            f" / --anima_half_checkpoint_max_tokens({n2}) 는 --anima_no_checkpoint_max_tokens({n1}) 이상이어야 합니다:"
-            f" 토큰 {n1} 이하는 체크포인팅 없이, {n1} 초과 N2 이하는 블록 절반만, N2 초과는 전체 체크포인팅"
-        )
+        raise ValueError(f"--anima_half_checkpoint_max_tokens ({n2}) must be >= --anima_no_checkpoint_max_tokens ({n1})"
+                         f" / --anima_half_checkpoint_max_tokens는 {n1} 이상이어야 합니다")
+    spec = getattr(args, "anima_ckpt_skip_blocks_by_tokens", None)
+    if spec and (n1 or n2):
+        raise ValueError("--anima_ckpt_skip_blocks_by_tokens cannot be combined with N1/N2 checkpoint token limits")
+    table = _parse_ckpt_skip_table(spec)
+    if table and table[-1][1] != "all" and n > table[-1][1]:
+        raise ValueError(f"--gradient_checkpointing_skip_blocks ({n}) must be <= the last table skip count"
+                         f" ({table[-1][1]}) so skip counts stay non-increasing with tokens")
+    if n or ckpt_skip_switching(args):
+        if not args.gradient_checkpointing:
+            logger.warning("Anima: checkpoint skip options ignored because --gradient_checkpointing is not enabled")
+            args.gradient_checkpointing_skip_blocks = 0
+            args.anima_ckpt_skip_blocks_by_tokens = None
+            args.anima_no_checkpoint_max_tokens = args.anima_half_checkpoint_max_tokens = 0
+        elif int(getattr(args, "blocks_to_swap", 0) or 0) > 0:
+            raise ValueError("checkpoint skipping cannot be combined with --blocks_to_swap")
+
+
+def validate_checkpoint_token_limits(args) -> None:
+    """Compatibility entry point; includes the new skip argument validation."""
+    validate_checkpoint_skip_args(args)
+
+
+def _checkpoint_skip_table(args, num_blocks):
+    spec = getattr(args, "anima_ckpt_skip_blocks_by_tokens", None)
+    if spec:
+        return parse_ckpt_skip_table(spec, num_blocks)
+    n1, n2 = checkpoint_token_limits(args)
+    # Equal limits preserve N1 precedence: N2 has an empty band.
+    return tuple([(n1, num_blocks)] if n1 else []) + tuple([(n2, num_blocks // 2)] if n2 > n1 else [])
+
+
+def checkpoint_skip_for_tokens(args, tokens: int, swapping: bool, num_blocks: int) -> int:
+    """First inclusive token ceiling wins; above the table retain the fixed N."""
+    if not args.gradient_checkpointing or swapping:
+        return 0
+    for limit, k in _checkpoint_skip_table(args, num_blocks):
+        if tokens <= limit:
+            return k
+    return int(getattr(args, "gradient_checkpointing_skip_blocks", 0) or 0)
 
 
 # Options that couple the rows of one forward: under --anima_micro_batch_max_tokens a chunk is not the batch (and under
@@ -111,50 +193,25 @@ def validate_micro_batch_args(args) -> list[str]:
     return micro_batch.row_coupling_messages(args, f"--anima_micro_batch_max_tokens {budget}")
 
 
-def checkpoint_mode_for_tokens(args, tokens: int, swapping: bool) -> str:
-    """The Block checkpointing mode of a micro-step of `tokens` DiT tokens: CKPT_NONE for tokens <= N1, CKPT_HALF for
-    N1 < tokens <= N2, CKPT_ALL above (and always with --blocks_to_swap); CKPT_NONE without --gradient_checkpointing."""
+def checkpoint_mode_for_tokens(args, tokens: int, swapping: bool, num_blocks: int = 40) -> str:
+    """Compatibility/logging wrapper: none / partial / all checkpointed blocks."""
     if not args.gradient_checkpointing:
         return CKPT_NONE
-    if swapping:
-        return CKPT_ALL
-    n1, n2 = checkpoint_token_limits(args)
-    if n1 and tokens <= n1:
-        return CKPT_NONE
-    if n2 and tokens <= n2:
-        return CKPT_HALF
-    return CKPT_ALL
+    k = checkpoint_skip_for_tokens(args, tokens, swapping, num_blocks)
+    return CKPT_NONE if k == num_blocks else CKPT_PARTIAL if k else CKPT_ALL
 
 
-def apply_checkpointing_for_tokens(anima, args, tokens: int, unsloth: bool, swapping: bool) -> str:
-    """--anima_no_checkpoint_max_tokens N1 (2026-10-25): a micro-step of at most N1 DiT tokens (one forward: batch rows x
-    tokens per sample, see micro_step_tokens) runs the blocks without gradient checkpointing (no recompute: the small
-    tiers of a multi-resolution dataset are host-bound, so the recompute is a third of their module calls, and their
-    activations are small). --anima_half_checkpoint_max_tokens N2: for N1 < tokens <= N2 only the even-indexed blocks are
-    checkpointed and the odd ones keep their activations (half the recompute for a micro-step whose full activations
-    would not fit, e.g. a 1-row 1024^2 micro-step of Anima-2.9B). Above N2, and with
-    --blocks_to_swap, every block runs with the configured checkpointing (unsloth / cpu offload as the trainer set it).
-    The block flags are plain attributes, so this is switched per micro-step; the current mode is kept on the model and
-    the flags are touched only when it changes (640-module micro-steps are host-bound: this must stay cheap). Returns
-    the mode of this micro-step. N1 = N2 = 0: nothing changes."""
-    mode = checkpoint_mode_for_tokens(args, tokens, swapping)
-    if not args.gradient_checkpointing or swapping or not any(checkpoint_token_limits(args)):
-        return mode  # nothing to switch: the flags stay as the trainer set them up
-    if getattr(anima, "_anima_ckpt_mode", None) == mode:
-        return mode
-    cpu_offload = bool(getattr(args, "cpu_offload_checkpointing", False))
-    if mode == CKPT_ALL:
-        anima.enable_gradient_checkpointing(cpu_offload=cpu_offload, unsloth_offload=unsloth)
-    elif mode == CKPT_NONE:
-        anima.disable_gradient_checkpointing()
-    else:
-        for i, block in enumerate(anima.blocks):  # even-indexed checkpointed, odd-indexed kept
-            if i % 2 == 0:
-                block.enable_gradient_checkpointing(cpu_offload=cpu_offload, unsloth_offload=unsloth)
-            else:
-                block.disable_gradient_checkpointing()
-    anima._anima_ckpt_mode = mode
-    return mode
+def apply_checkpointing_for_tokens(anima, args, tokens: int, unsloth: bool, swapping: bool) -> int:
+    """Apply a tail skip count only when its token tier changes; fixed N is set during prepare."""
+    k = checkpoint_skip_for_tokens(args, tokens, swapping, anima.num_blocks)
+    if not args.gradient_checkpointing or swapping or not ckpt_skip_switching(args):
+        return k
+    if getattr(anima, "_anima_ckpt_skip", None) == k:
+        return k
+    anima.enable_gradient_checkpointing(cpu_offload=bool(getattr(args, "cpu_offload_checkpointing", False)),
+                                        unsloth_offload=unsloth, skip_blocks=k)
+    anima._anima_ckpt_skip = k
+    return k
 
 
 def validate_block_compile_args(args) -> None:
@@ -383,9 +440,14 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
         self.ileco_prompt_pairs = None
         self.addift_pair_settings = None
         self._tsm_grouped_supported = True  # TSM-LoKr tsm_grouped_accumulation: see get_noise_pred_and_target
-        self._ckpt_modes_logged = set()  # per-token-count checkpointing modes announced once (get_noise_pred_and_target)
+        self._ckpt_skips_logged = set()  # per-token-count checkpointing modes announced once (get_noise_pred_and_target)
         self._train_dataset_group = None  # --anima_block_compile: the buckets' token counts (after_network_loaded)
         self._tier_timer = None  # --anima_tier_timing: library/tier_timing.TierTimer, created at the first micro-step
+        if os.environ.get("ANIMA_CKPT_SKIP_PROBE") == "1":
+            # Bind instrumentation only when requested: the default micro-step hooks have zero probe overhead.
+            self._ckpt_skip_probe_span = None
+            self.on_micro_step_start = self._probe_micro_step_start
+            self.on_micro_step_end = self._probe_micro_step_end
         self._ckpt_merged_unet = None  # --anima_ckpt_nograd_merged: the DiT, for the one-time cache size log (on_epoch_end)
         self._ckpt_merged_logged = False
         self._stream_fp32 = False  # --anima_stream_fp32: the DiT was switched (prepare_unet_with_accelerator)
@@ -394,7 +456,7 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
         # The Anima DiT consumes padding_mask read-only (resize/expand/concat, never
         # mutated in place), so a single reusable buffer per key avoids a fresh CUDA
         # allocation on every forward pass.
-        self._padding_mask_cache = {}
+        self._padding_mask_cache = OrderedDict()  # 11-27: bounded LRU (one zero mask per bucket shape grew without limit)
 
     def get_padding_mask(self, batch_size: int, height: int, width: int, dtype: torch.dtype, device) -> torch.Tensor:
         """Return a cached zero padding mask for the given shape/dtype/device.
@@ -407,6 +469,10 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
         if mask is None:
             mask = torch.zeros(batch_size, 1, height, width, dtype=dtype, device=device)
             self._padding_mask_cache[key] = mask
+            while len(self._padding_mask_cache) > 16:
+                self._padding_mask_cache.popitem(last=False)
+        else:
+            self._padding_mask_cache.move_to_end(key)
         return mask
 
     def get_adaptive_model_type(self, args) -> str:
@@ -613,7 +679,6 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
             args.blocks_to_swap is None or args.blocks_to_swap == 0
         ) or not args.cpu_offload_checkpointing, "blocks_to_swap is not supported with cpu_offload_checkpointing"
 
-        validate_checkpoint_token_limits(args)  # --anima_half_checkpoint_max_tokens >= --anima_no_checkpoint_max_tokens
         for message in validate_micro_batch_args(args):  # --anima_micro_batch_max_tokens >= 0; row-coupling options
             logger.warning(message)
         micro_batch.validate_step_rows(args)  # --step_rows: accumulation 1, batch_loss_norm_rows 0 / N (processes: train())
@@ -637,6 +702,9 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
                 args.blocks_to_swap is None or args.blocks_to_swap == 0
             ), "blocks_to_swap is not supported with unsloth_offload_checkpointing"
 
+        # Unsloth above implies gradient checkpointing; validate skips against that effective setting.
+        validate_checkpoint_skip_args(args)
+
         train_dataset_group.verify_bucket_reso_steps(16)  # WanVAE spatial downscale = 8 and patch size = 2
         if val_dataset_group is not None:
             val_dataset_group.verify_bucket_reso_steps(16)
@@ -654,9 +722,7 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
 
         # Load VAE
         logger.info("Loading Anima VAE...")
-        vae = qwen_image_autoencoder_kl.load_vae(
-            args.vae, device="cpu", disable_mmap=True, spatial_chunk_size=args.vae_chunk_size, disable_cache=args.vae_disable_cache
-        )
+        vae = anima_train_utils.load_qwen_image_vae(args, device="cpu", disable_mmap=True)
         vae.to(weight_dtype)
         vae.eval()
 
@@ -1433,6 +1499,34 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
         )
 
     # --anima_tier_timing (library/tier_timing.py): one span per micro-step, keyed by the tier of its tokens per sample
+    def _probe_micro_step_start(self, args, accelerator, sub_batch, unet):
+        """ANIMA_CKPT_SKIP_PROBE=1: measure the complete forward/loss/backward micro-step, in seconds/bytes."""
+        self._ckpt_skip_probe_span = None
+        if accelerator.device.type == "cuda":
+            model = accelerator.unwrap_model(unet)
+            tokens = tier_timing.sample_tokens(sub_batch, anima_patch_spatial(model)) * micro_batch.batch_rows(sub_batch)
+            k = checkpoint_skip_for_tokens(args, tokens, self.is_swapping_blocks, model.num_blocks)
+            torch.cuda.synchronize(accelerator.device)
+            torch.cuda.reset_peak_memory_stats(accelerator.device)
+            self._ckpt_skip_probe_span = (time.perf_counter(), tokens, k, getattr(args, "output_dir", None) or ".")
+        AnimaNetworkTrainer.on_micro_step_start(self, args, accelerator, sub_batch, unet)
+
+    def _probe_micro_step_end(self, args, accelerator):
+        AnimaNetworkTrainer.on_micro_step_end(self, args, accelerator)
+        span = self._ckpt_skip_probe_span
+        self._ckpt_skip_probe_span = None
+        if span is None:
+            return
+        started, tokens, k, output_dir = span
+        torch.cuda.synchronize(accelerator.device)
+        elapsed = time.perf_counter() - started
+        record = dict(tokens=tokens, k=k, max_allocated=torch.cuda.max_memory_allocated(accelerator.device),
+                      reserved=torch.cuda.memory_reserved(accelerator.device), time=elapsed)
+        os.makedirs(output_dir, exist_ok=True)
+        path = os.path.join(output_dir, f"anima_ckpt_skip_probe.rank{accelerator.process_index}.jsonl")
+        with open(path, "a", encoding="utf-8") as stream:
+            stream.write(json.dumps(record) + "\n")
+
     def on_micro_step_start(self, args, accelerator, sub_batch, unet):
         if not getattr(args, "anima_tier_timing", False):
             return
@@ -1608,21 +1702,18 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
         anima: anima_models.Anima = unet
         if self._ckpt_merged_unet is None and anima_models.CKPT_NOGRAD_MERGED:
             self._ckpt_merged_unet = unet
-        if is_train and args.gradient_checkpointing and any(checkpoint_token_limits(args)):
+        if is_train and args.gradient_checkpointing and ckpt_skip_switching(args):
             m = accelerator.unwrap_model(anima)
-            tokens = micro_step_tokens(latents, anima_patch_spatial(m))  # rows x tokens per sample: what the memory scales with
-            mode = apply_checkpointing_for_tokens(m, args, tokens, self._use_unsloth_offload_checkpointing,
-                                                  self.is_swapping_blocks)
-            if mode != CKPT_ALL and mode not in self._ckpt_modes_logged:  # each reduced mode once, with its token count
-                self._ckpt_modes_logged.add(mode)
-                n1, n2 = checkpoint_token_limits(args)
-                this = f"this one: {int(latents.shape[0])} x {tokens // int(latents.shape[0])} = {tokens}"
-                if mode == CKPT_NONE:
-                    logger.info(f"gradient checkpointing off for micro-steps of <= {n1} DiT tokens ({this});"
-                                f" {'every other Block' if n2 else 'on'} above")
-                else:
-                    logger.info(f"gradient checkpointing on every other Block (even-indexed) for micro-steps of"
-                                f" {n1} < tokens <= {n2} DiT tokens ({this}); all Blocks above")
+            tokens = micro_step_tokens(latents, anima_patch_spatial(m))
+            k = apply_checkpointing_for_tokens(m, args, tokens, self._use_unsloth_offload_checkpointing,
+                                              self.is_swapping_blocks)
+            if k not in self._ckpt_skips_logged:
+                self._ckpt_skips_logged.add(k)
+                table = _checkpoint_skip_table(args, m.num_blocks)
+                limit = next((limit for limit, _ in table if tokens <= limit), None)
+                band = f"≤{limit}" if limit is not None else f">{table[-1][0]}" if table else "all"
+                logger.info("checkpointed %s/%s (last %s kept) for %s tokens (this micro-step: %s)",
+                            m.num_blocks - k, m.num_blocks, k, band, tokens)
 
         if args.ileco:
             return self.get_ileco_noise_pred_and_target(
@@ -1987,10 +2078,20 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
             unet.crossattn_like_inference = True
             if getattr(args, "anima38_connector", None):
                 logger.warning("--anima_crossattn_like_inference: not applied to the Anima-3.8B Semantic Connector context")
-        # The base NetworkTrainer only calls enable_gradient_checkpointing(cpu_offload=True/False),
-        # so we re-apply with unsloth_offload if needed (after base has already enabled it).
-        if self._use_unsloth_offload_checkpointing and args.gradient_checkpointing:
-            unet.enable_gradient_checkpointing(unsloth_offload=True)
+        # Base preparation enables every block. Re-apply the fixed tail skip and offloads,
+        # and validate table bounds now that the model's actual block count is known.
+        n = int(getattr(args, "gradient_checkpointing_skip_blocks", 0) or 0)
+        if args.gradient_checkpointing:
+            if not 0 <= n <= unet.num_blocks:
+                raise ValueError(f"--gradient_checkpointing_skip_blocks must be between 0 and {unet.num_blocks}, got {n}")
+            table = _checkpoint_skip_table(args, unet.num_blocks)
+            if table and n > table[-1][1]:
+                raise ValueError(f"--gradient_checkpointing_skip_blocks ({n}) must be <= the last token tier's skip count"
+                                 f" ({table[-1][1]}) so skip counts stay non-increasing with tokens")
+            if self._use_unsloth_offload_checkpointing or n > 0 or ckpt_skip_switching(args):
+                unet.enable_gradient_checkpointing(cpu_offload=bool(getattr(args, "cpu_offload_checkpointing", False)),
+                                                   unsloth_offload=self._use_unsloth_offload_checkpointing, skip_blocks=n)
+            unet._anima_ckpt_skip = n
 
         if not self.is_swapping_blocks:
             return super().prepare_unet_with_accelerator(args, accelerator, unet)
@@ -2052,20 +2153,20 @@ def setup_parser() -> argparse.ArgumentParser:
         help="offload activations to CPU RAM using async non-blocking transfers (faster than --cpu_offload_checkpointing). "
         "Cannot be used with --cpu_offload_checkpointing or --blocks_to_swap.",
     )
+    parser.add_argument("--gradient_checkpointing_skip_blocks", type=int, default=0,
+                        help="keep the last N Blocks' activations instead of checkpointing (default 0);"
+                             " fallback above all token ceilings. Cannot be combined with --blocks_to_swap")
+    parser.add_argument("--anima_ckpt_skip_blocks_by_tokens", type=str, default=None,
+                        help="ascending inclusive micro-step token ceilings and non-increasing tail skip counts,"
+                             " e.g. 1024:all,4096:12,9216:3; tokens = rows x DiT tokens per sample."
+                             " Cannot be combined with N1/N2 shorthands or --blocks_to_swap")
     parser.add_argument("--anima_no_checkpoint_max_tokens", type=int, default=0,
-                        help="run the micro-steps of at most this many DiT tokens (one forward: batch rows x tokens per sample,"
-                             " latent H/2 x W/2; a 512^2 image = 1024 tokens) without gradient checkpointing - no recompute,"
-                             " the activations stay in VRAM -"
-                             " and the larger ones with the configured checkpointing (or half-checkpointed up to"
-                             " --anima_half_checkpoint_max_tokens when that is set). Ignored with --blocks_to_swap."
-                             " 0 = off (no un-checkpointed regime)")
+                        help="N1 shorthand for N1:all (skip every Block up to this micro-step token count);"
+                             " 0 = off. Cannot be combined with a skip table or --blocks_to_swap")
     parser.add_argument("--anima_half_checkpoint_max_tokens", type=int, default=0,
-                        help="run the micro-steps with more DiT tokens than --anima_no_checkpoint_max_tokens but at most"
-                             " this many with only every other Block checkpointed (the even-indexed Blocks recompute, the"
-                             " odd-indexed ones keep their activations: half the recompute, about half the activation VRAM"
-                             " of no checkpointing; a 1024^2 image = 4096 tokens), larger ones with every Block"
-                             " checkpointed. Must be >= --anima_no_checkpoint_max_tokens when both are set; ignored with"
-                             " --blocks_to_swap. 0 = off")
+                        help="N2 shorthand for N2:num_blocks//2 (keep the last half of the Blocks' activations);"
+                             " must be >= N1 when both are set. Above N2 use --gradient_checkpointing_skip_blocks."
+                             " 0 = off. Cannot be combined with a skip table or --blocks_to_swap")
     parser.add_argument("--anima_micro_batch_max_tokens", type=int, default=0,
                         help="run a dataset batch whose DiT tokens (rows x tokens per sample; a 512^2 image = 1024, 1024^2 ="
                              " 4096, 2048^2 = 16384) exceed this many as even chunks of rows that fit, each with its own"
@@ -2233,12 +2334,15 @@ if __name__ == "__main__":
     # in train_network.py WITHOUT triggering the generic "Using Rectified Flow" log block.
     args._anima_model = True
 
-    prepare_anima_runtime(args)
-
-    if args.anima38_connector:
-        from library.anima38.trainer import make_anima38_trainer
-
-        trainer = make_anima38_trainer(AnimaNetworkTrainer)  # Qwen3.5-4B + Semantic Connector v2 conditioning
+    if args.show_timesteps:
+        anima_train_utils.show_timesteps(args)
     else:
-        trainer = AnimaNetworkTrainer()
-    trainer.train(args)
+        prepare_anima_runtime(args)
+
+        if args.anima38_connector:
+            from library.anima38.trainer import make_anima38_trainer
+
+            trainer = make_anima38_trainer(AnimaNetworkTrainer)  # Qwen3.5-4B + Semantic Connector v2 conditioning
+        else:
+            trainer = AnimaNetworkTrainer()
+        trainer.train(args)
