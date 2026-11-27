@@ -5,6 +5,7 @@ import json
 import os
 import time
 from functools import lru_cache
+from collections import OrderedDict
 from typing import Any, Optional, Union
 
 import numpy as np
@@ -425,7 +426,7 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
         # The Anima DiT consumes padding_mask read-only (resize/expand/concat, never
         # mutated in place), so a single reusable buffer per key avoids a fresh CUDA
         # allocation on every forward pass.
-        self._padding_mask_cache = {}
+        self._padding_mask_cache = OrderedDict()  # 11-27: bounded LRU (one zero mask per bucket shape grew without limit)
 
     def get_padding_mask(self, batch_size: int, height: int, width: int, dtype: torch.dtype, device) -> torch.Tensor:
         """Return a cached zero padding mask for the given shape/dtype/device.
@@ -438,6 +439,10 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
         if mask is None:
             mask = torch.zeros(batch_size, 1, height, width, dtype=dtype, device=device)
             self._padding_mask_cache[key] = mask
+            while len(self._padding_mask_cache) > 16:
+                self._padding_mask_cache.popitem(last=False)
+        else:
+            self._padding_mask_cache.move_to_end(key)
         return mask
 
     def get_adaptive_model_type(self, args) -> str:

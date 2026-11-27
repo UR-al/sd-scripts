@@ -4,6 +4,7 @@
 import contextlib
 import math
 import re
+from collections import OrderedDict
 from typing import Any, Optional, Tuple
 
 import torch
@@ -615,6 +616,8 @@ class VideoPositionEmb(nn.Module):
 
 
 class VideoRopePosition3DEmb(VideoPositionEmb):
+    COS_SIN_CACHE_MAXSIZE = 4  # 2048^2 bucket: 16 MiB per entry -> <= 64 MiB
+
     """3D Rotary Position Embedding for video (T, H, W) dimensions."""
 
     def __init__(
@@ -660,7 +663,9 @@ class VideoRopePosition3DEmb(VideoPositionEmb):
         self.h_ntk_factor = h_extrapolation_ratio ** (dim_h / (dim_h - 2))
         self.w_ntk_factor = w_extrapolation_ratio ** (dim_w / (dim_w - 2))
         self.t_ntk_factor = t_extrapolation_ratio ** (dim_t / (dim_t - 2))
-        self._cos_sin_cache: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+        # 11-27: bounded LRU. An unbounded dict kept fp32 cos/sin for every bucket shape on the GPU (1,036 buckets = ~8 GiB
+        # on a ~1,000-bucket dataset -> WDDM spill, 2x slower steps). Evicted entries are recomputed identically.
+        self._cos_sin_cache: "OrderedDict[tuple, tuple[torch.Tensor, torch.Tensor]]" = OrderedDict()
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
@@ -691,6 +696,7 @@ class VideoRopePosition3DEmb(VideoPositionEmb):
                 key = self._cache_key(T, H, W, fps)
                 cached = self._cos_sin_cache.get(key)
                 if cached is not None:
+                    self._cos_sin_cache.move_to_end(key)
                     return cached
 
         h_ntk_factor = h_ntk_factor if h_ntk_factor is not None else self.h_ntk_factor
@@ -755,6 +761,9 @@ class VideoRopePosition3DEmb(VideoPositionEmb):
             ):
                 key = self._cache_key(T, H, W, fps)
                 self._cos_sin_cache[key] = result
+                self._cos_sin_cache.move_to_end(key)
+                while len(self._cos_sin_cache) > self.COS_SIN_CACHE_MAXSIZE:
+                    self._cos_sin_cache.popitem(last=False)
 
         return result
 
