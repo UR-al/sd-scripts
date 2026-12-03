@@ -392,6 +392,63 @@ def validate_tier_timing_args(args) -> None:
         raise ValueError(f"--anima_tier_timing_every must be >= 1 (optimizer steps between reports), got {every}")
 
 
+# Loss / noise options of the shared parser (train_util, custom_train_functions, train_network) that the Anima path never
+# reads (checked 2026-12-03): Anima draws plain Gaussian noise (torch.randn_like in get_noise_pred_and_target and the
+# iLECO / ADDifT paths), takes its timesteps from flux_train_utils.get_noisy_model_input_and_timesteps, trains on the flow
+# target noise - latents with a flow-matching scheduler, and its post_process_loss applies only --min_snr_gamma.
+# Groups of ((option, values that change nothing - the parser default among them), ...), why.
+ANIMA_IGNORED_OPTION_GROUPS = (
+    ((("noise_offset", (None, 0)), ("noise_offset_random_strength", (False,)), ("adaptive_noise_scale", (None, 0)),
+      ("multires_noise_iterations", (None, 0)), ("multires_noise_discount", (0.3,))),
+     "Anima draws plain Gaussian noise (torch.randn_like); noise offset and multires noise exist only in the SD-family"
+     " noise path, train_util.get_noise_noisy_latents_and_timesteps (--ip_noise_gamma does apply)"),
+    ((("zero_terminal_snr", (False,)),),
+     "it rescales DDPM betas, and Anima uses a flow-matching scheduler"),
+    ((("v_parameterization", (False,)),),
+     "the Anima target is always the flow velocity noise - latents"),
+    ((("scale_v_pred_loss_like_noise_pred", (False,)), ("v_pred_like_loss", (None, 0)),
+      ("debiased_estimation_loss", (False,))),
+     "these DDPM loss weightings run only on the non-flow path of train_network's post_process_loss; Anima's applies"
+     " only --min_snr_gamma"),
+    ((("timestep_distribution", ("uniform",)), ("logit_normal_mean", (0.0,)), ("logit_normal_std", (1.1,))),
+     "they shape the SD-family DDPM timestep sampler; Anima samples with --timestep_sampling / --sigmoid_scale (or"
+     " --weighting_scheme / --logit_mean / --logit_std with --timestep_sampling sigma)"),
+    ((("flow_model", (False,)), ("flow_timestep_distribution", ("logit_normal",)), ("flow_logit_mean", (0.0,)),
+      ("flow_logit_std", (1.0,)), ("flow_uniform_shift", (False,)), ("flow_uniform_base_pixels", (1048576.0,)),
+      ("flow_uniform_static_ratio", (None,))),
+     "they switch SD-family models to Rectified Flow (train_util); Anima is a flow model already and samples with"
+     " --timestep_sampling"),
+)
+
+
+def anima_ignored_option_messages(args) -> list[str]:
+    """One warning per group of ANIMA_IGNORED_OPTION_GROUPS with a member set to a value that would matter elsewhere,
+    one for --min_timestep / --max_timestep narrowing the range without --adaptive_timestep_sampling (only the adaptive
+    sampler reads them), and one for --discrete_flow_shift other than 1 with a --timestep_sampling that does not apply
+    it (only 'shift' and 'sigma' do). Never changes args."""
+    def flag(name, value):
+        return f"--{name}" if value is True else f"--{name} {value}"
+
+    messages = []
+    for options, why in ANIMA_IGNORED_OPTION_GROUPS:
+        given = [flag(name, getattr(args, name)) for name, inert in options if getattr(args, name, inert[0]) not in inert]
+        if given:
+            messages.append(f"Anima: {' / '.join(given)} has no effect: {why}. Remove it")
+    adaptive = bool(getattr(args, "adaptive_timestep_sampling", False))
+    if not adaptive:
+        full_range = (("min_timestep", (None, 0)), ("max_timestep", (None, 1000)))  # Anima: 1000 train timesteps
+        given = [flag(name, getattr(args, name)) for name, inert in full_range if getattr(args, name, None) not in inert]
+        if given:
+            messages.append(f"Anima: {' / '.join(given)} has no effect without --adaptive_timestep_sampling: the Anima"
+                            " sampler (flux_train_utils.get_noisy_model_input_and_timesteps) does not read it")
+        shift = getattr(args, "discrete_flow_shift", 1.0)
+        sampling = getattr(args, "timestep_sampling", "sigmoid")
+        if shift not in (None, 1.0) and sampling not in ("shift", "sigma"):
+            messages.append(f"Anima: --discrete_flow_shift {shift} has no effect with --timestep_sampling {sampling}: only"
+                            " 'shift' and 'sigma' apply it (sample images use the prompt's flow shift)")
+    return messages
+
+
 class AnimaNetworkTrainer(train_network.NetworkTrainer):
     def __init__(self):
         super().__init__()
@@ -561,6 +618,9 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
                 f"cfm_lambda={getattr(args, 'cfm_lambda', 0.05)}. "
                 "A negative contrastive loss term will be subtracted from the main loss each step."
             )
+
+        for message in anima_ignored_option_messages(args):  # shared-parser loss / noise options Anima never reads
+            logger.warning(message)
 
         if args.fp8_base or args.fp8_base_unet:
             logger.warning("fp8_base and fp8_base_unet are not supported. / fp8_baseとfp8_base_unetはサポートされていません。")
@@ -2104,8 +2164,9 @@ def setup_parser() -> argparse.ArgumentParser:
                              " weightings the gradient and the logged loss are the batch mean's, as one forward of the whole"
                              " batch, with the peak VRAM of one chunk; options that couple the rows of one forward are"
                              " refused (contrastive_flow_matching, adaptive_timestep_sampling, anchor/adv SNR gates, dynamic"
-                             " patch-topology weighting) or warned about (antithetic / stratified / QMC sampling, antithetic"
-                             " noise pairing, flow_use_ot: formed within each chunk). Lets a multi-resolution dataset use"
+                             " patch-topology weighting) or warned about (antithetic / stratified sampling, antithetic"
+                             " noise pairing, flow_use_ot: formed within each chunk; QMC is not, its sequence runs across"
+                             " chunks). Lets a multi-resolution dataset use"
                              " one batch_size for every tier (e.g. 8 with 20000: a full-area bucket of the 2048 tier runs"
                              " 1 row per chunk, 1536 2, 1024 4, 512 all 8; smaller buckets of a tier more rows). The token"
                              " count comes from the cached latents or the pixel size. 0 = off (library/micro_batch.py)")

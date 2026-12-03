@@ -141,7 +141,8 @@ def _forward_loss_rows(args, dit, batch, accelerator, latents, noise, noisy, tim
 
     # the loss chain (train_network.NetworkTrainer.process_batch, is_train, no network)
     model_pred = model_pred.to(dtype=torch.float64)
-    huber_c = train_util.get_huber_threshold_if_needed(args, sigmas_flat, noise_scheduler)
+    # sigmas= : the full FT does not set args._anima_model (the LoRA trainer's unit marker), the schedule reads s in [0, 1]
+    huber_c = train_util.get_huber_threshold_if_needed(args, sigmas_flat, noise_scheduler, sigmas=sigmas_flat)
     loss = train_util.conditional_loss(model_pred, target, args.loss_type, "none", huber_c,
                                        scale=float(getattr(args, "loss_scale", 1.0)))
     if weighting is not None:

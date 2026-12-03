@@ -205,7 +205,8 @@ def validate_step_rows(args: Any, num_processes: int = 1) -> int:
 
 # Options that couple the rows of one forward. When an optimizer step runs as several forwards (a token-budget chunk or a
 # --step_rows pack is not the batch) the refused ones change the objective; the warned ones stay unbiased, but their
-# pairing / strata / OT matching form within each forward (none in a 1-row one). Used by
+# pairing / strata / OT matching form within each forward (none in a 1-row one). QMC sampling is not among them: its
+# sequence advances across calls, so the chunks of a step (1-row ones included) still share one sequence. Used by
 # anima_train_network.validate_micro_batch_args (the budget) and step_rows_messages (--step_rows, every network trainer).
 ROW_COUPLING_REFUSED = (
     ("contrastive_flow_matching", "contrastive flow matching rolls its negatives within the forward (a 1-row chunk has none)"),
@@ -214,7 +215,7 @@ ROW_COUPLING_REFUSED = (
     ("adv_snr_weighting", "the adv SNR gate is normalised to batch-mean 1 over the forward"),
 )
 ROW_COUPLING_WARNED = ("antithetic_timestep_sampling", "antithetic_noise_pairing", "stratified_timestep_sampling",
-                       "qmc_timestep_sampling", "flow_use_ot")
+                       "flow_use_ot")
 
 
 def row_coupling_messages(args: Any, cause: str) -> List[str]:

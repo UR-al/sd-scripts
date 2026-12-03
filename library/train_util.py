@@ -5938,14 +5938,20 @@ def add_training_arguments(parser: argparse.ArgumentParser, support_dreambooth: 
         type=str,
         default="snr",
         choices=["constant", "exponential", "snr"],
-        help="The scheduling method for Huber loss (constant, exponential, or SNR-based). Only used when loss_type is 'huber' or 'smooth_l1'. default is snr"
-        + " / Huber損失のスケジューリング方法（constant、exponential、またはSNRベース）。loss_typeが'huber'または'smooth_l1'の場合に有効、デフォルトは snr",
+        help="The scheduling method for Huber loss (constant, exponential, or SNR-based). Only used when loss_type is 'huber' or 'smooth_l1'. default is snr."
+        " The threshold c per sample: constant = huber_c * huber_scale; exponential = huber_scale * huber_c ** (t / num_train_timesteps)"
+        " (flow-matching models such as Anima, MOSS, FLUX.1, SD3, Lumina: huber_scale * huber_c ** sigma);"
+        " snr = (1 - huber_c) / (1 + noise-to-signal ratio) ** 2 + huber_c (flow matching: (1 - huber_c) * (1 - sigma) ** 2 + huber_c),"
+        " i.e. 1 without noise down to huber_c at pure noise, huber_scale unused."
+        + " / Huber損失のスケジューリング方法（constant、exponential、またはSNRベース）。loss_typeが'huber'または'smooth_l1'の場合に有効、デフォルトは snr。"
+        " flow matching モデル（Anima、MOSS、FLUX.1、SD3、Lumina）では t / num_train_timesteps の代わりにノイズ量 sigma（0～1）を使う",
     )
     parser.add_argument(
         "--huber_c",
         type=float,
         default=0.1,
-        help="The Huber loss decay parameter. Only used if one of the huber loss modes (huber or smooth l1) is selected with loss_type. default is 0.1"
+        help="The Huber loss decay parameter: the threshold at pure noise for the exponential and snr schedules (times huber_scale for exponential)."
+        " Only used if one of the huber loss modes (huber or smooth l1) is selected with loss_type. default is 0.1"
         " / Huber損失の減衰パラメータ。loss_typeがhuberまたはsmooth l1の場合に有効。デフォルトは0.1",
     )
 
@@ -5953,7 +5959,8 @@ def add_training_arguments(parser: argparse.ArgumentParser, support_dreambooth: 
         "--huber_scale",
         type=float,
         default=1.0,
-        help="The Huber loss scale parameter. Only used if one of the huber loss modes (huber or smooth l1) is selected with loss_type. default is 1.0"
+        help="The Huber loss scale parameter: multiplies the constant and exponential schedules (not snr)."
+        " Only used if one of the huber loss modes (huber or smooth l1) is selected with loss_type. default is 1.0"
         " / Huber損失のスケールパラメータ。loss_typeがhuberまたはsmooth l1の場合に有効。デフォルトは1.0",
     )
 
@@ -6000,8 +6007,9 @@ def add_training_arguments(parser: argparse.ArgumentParser, support_dreambooth: 
         " steps per epoch = ceil(rows per epoch / N); not with resolution jitter. A step is several forwards (one per"
         " bucket batch or boundary piece), so the options that couple the rows of one forward are refused"
         " (--contrastive_flow_matching, --adaptive_timestep_sampling, --anchor_snr_weighting, --adv_snr_weighting, a dynamic"
-        " --patch_topology_dynamic_weighting) or warned about (antithetic / stratified / QMC sampling, --antithetic_noise_pairing,"
-        " --flow_use_ot), as with --anima_micro_batch_max_tokens. 0 = off (network trainers)",
+        " --patch_topology_dynamic_weighting) or warned about (antithetic / stratified sampling, --antithetic_noise_pairing,"
+        " --flow_use_ot; QMC is not: its sequence runs across forwards), as with --anima_micro_batch_max_tokens. 0 = off"
+        " (network trainers)",
     )
     parser.add_argument(
         "--cuda_memory_fraction",
@@ -6818,8 +6826,13 @@ def resume_from_local_or_hf_if_specified(accelerator, args):
     accelerator.load_state(dirname)
 
 
-def get_optimizer(args, trainable_params, optimizer_kwargs: Dict = {}) -> tuple[str, str, object]:
+def get_optimizer(args, trainable_params, optimizer_kwargs: Optional[Dict] = None) -> tuple[str, str, object]:
     # "Optimizer to use: AdamW, AdamW8bit, Lion, SGDNesterov, SGDNesterov8bit, PagedAdamW, PagedAdamW8bit, PagedAdamW32bit, Lion8bit, PagedLion8bit, AdEMAMix8bit, PagedAdEMAMix8bit, DAdaptation(DAdaptAdamPreprint), DAdaptAdaGrad, DAdaptAdam, DAdaptAdan, DAdaptAdanIP, DAdaptLion, DAdaptSGD, Adafactor"
+
+    # A fresh dict per call. The --optimizer_args parsed below and the defaults filled in (SGDNesterov momentum,
+    # Adafactor relative_step) used to go into a shared default dict, so a second optimizer built in the same process
+    # got the first one's arguments; they must not change the caller's dict either.
+    optimizer_kwargs = {} if optimizer_kwargs is None else dict(optimizer_kwargs)
 
     optimizer_type = args.optimizer_type
     if args.use_8bit_adam:
@@ -8502,26 +8515,73 @@ def get_noise_noisy_latents_and_timesteps(
     return noise, noisy_latents, timesteps
 
 
-def get_huber_threshold_if_needed(args, timesteps: torch.Tensor, noise_scheduler) -> Optional[torch.Tensor]:
+def get_huber_threshold_if_needed(
+    args, timesteps: torch.Tensor, noise_scheduler, sigmas: Optional[torch.Tensor] = None
+) -> Optional[torch.Tensor]:
+    """The threshold c of the Huber-type losses for --huber_schedule: None when args.loss_type takes none, a 0-dim
+    tensor for 'constant', else one value per sample (conditional_loss broadcasts it over each sample).
+
+    DDPM (a scheduler with alphas_cumprod and no --flow_model): `timesteps` are the integer steps t in [0, T),
+    T = noise_scheduler.config.num_train_timesteps.
+        exponential: huber_scale * huber_c ** (t / T)
+        snr:         (1 - huber_c) / (1 + r) ** 2 + huber_c, r = sqrt((1 - alphas_cumprod[t]) / alphas_cumprod[t])
+    Flow matching (x_s = (1 - s) x0 + s eps, noise level s in [0, 1]): the same schedules over s. Its noise-to-signal
+    ratio is r = s / (1 - s) (x_s / (1 - s) = x0 + r eps), so 1 + r = 1 / (1 - s):
+        exponential: huber_scale * huber_c ** s
+        snr:         (1 - huber_c) * (1 - s) ** 2 + huber_c   (1 at s = 0, huber_c at s = 1; huber_scale unused, as DDPM)
+    s is `sigmas` when given (flattened, one per sample): callers whose timesteps are already s pass them as sigmas=
+    (anima_train.py, anima_train_control_net_lllite.py, library/moss/ft_loss.py; train_network.NetworkTrainer for the
+    trainers marked hf_timesteps_in_sigma / anchor_timesteps_in_sigma, i.e. Anima and MOSS, whatever entry point built
+    them). Without it s comes from `timesteps`, whose unit depends on the caller:
+      - args._anima_model (set by anima_train_network.py / moss_train_network.py main): their get_noise_pred_and_target
+        hands train_network.process_batch s itself (timesteps / 1000, sigmas.flatten()): s = timesteps;
+      - any other flow-matching caller (Flux / SD3 / Lumina / HunyuanImage network trainers, flux_train.py,
+        sd3_train.py, SDXL --flow_model) passes T * s: s = timesteps / T.
+    The result keeps the dtype and device of what it is computed from (as before for DDPM)."""
     if args.loss_type not in {"huber", "smooth_l1", "standard_pseudo_huber", "standard_huber", "standard_smooth_l1", "soft_welsch","scaled_quadratic", "smooth_l2_log"}:
         return None
 
     if args.huber_schedule == "constant":
-        result = torch.tensor(args.huber_c * float(args.huber_scale), device=timesteps.device)
-    elif args.huber_schedule == "exponential":
-        alpha = -math.log(args.huber_c) / noise_scheduler.config.num_train_timesteps
-        result = torch.exp(-alpha * timesteps) * float(args.huber_scale)
-    elif args.huber_schedule == "snr":
-        if not hasattr(noise_scheduler, "alphas_cumprod"):
-            raise NotImplementedError("Huber schedule 'snr' is not supported with the current model.")
-        alphas_cumprod = torch.index_select(noise_scheduler.alphas_cumprod.to(device=timesteps.device), 0, timesteps)
-        sigmas = ((1.0 - alphas_cumprod) / alphas_cumprod) ** 0.5
-        result = (1 - args.huber_c) / (1 + sigmas) ** 2 + args.huber_c
-        result = result.to(timesteps.device)
-    else:
+        return torch.tensor(args.huber_c * float(args.huber_scale), device=timesteps.device)
+    if args.huber_schedule not in ("exponential", "snr"):
         raise NotImplementedError(f"Unknown Huber loss schedule {args.huber_schedule}!")
 
-    return result
+    flow_matching = (
+        sigmas is not None
+        or getattr(args, "_anima_model", False)
+        or getattr(args, "flow_model", False)
+        or not hasattr(noise_scheduler, "alphas_cumprod")
+    )
+    if not flow_matching:
+        # DDPM: integer timesteps in [0, T)
+        if args.huber_schedule == "exponential":
+            alpha = -math.log(args.huber_c) / noise_scheduler.config.num_train_timesteps
+            result = torch.exp(-alpha * timesteps) * float(args.huber_scale)
+        else:
+            alphas_cumprod = torch.index_select(noise_scheduler.alphas_cumprod.to(device=timesteps.device), 0, timesteps)
+            noise_to_signal = ((1.0 - alphas_cumprod) / alphas_cumprod) ** 0.5
+            result = (1 - args.huber_c) / (1 + noise_to_signal) ** 2 + args.huber_c
+            result = result.to(timesteps.device)
+        return result
+
+    # Flow matching: the noise level s = level / unit
+    if sigmas is not None:
+        level, unit = sigmas.reshape(-1), 1.0
+    elif getattr(args, "_anima_model", False):
+        level, unit = timesteps, 1.0
+    else:
+        unit = getattr(getattr(noise_scheduler, "config", None), "num_train_timesteps", None)
+        if unit is None:
+            raise ValueError(
+                f"Huber schedule '{args.huber_schedule}': the noise level of a flow-matching model is unknown here (no"
+                " sigmas given and no noise scheduler with num_train_timesteps); pass sigmas="
+            )
+        level = timesteps
+    if args.huber_schedule == "exponential":
+        alpha = -math.log(args.huber_c) / unit
+        return torch.exp(-alpha * level) * float(args.huber_scale)
+    s = (level / unit).clamp(0.0, 1.0)
+    return (1 - args.huber_c) * (1 - s) ** 2 + args.huber_c
 
 def calculate_val_loss_check(args, global_step, epoch_step, val_dataloader, train_dataloader) -> bool:
     if val_dataloader is None:
@@ -10031,13 +10091,13 @@ def get_wavelet_mask(
     - Smooth regions (A close to 0) receive l*T steps (the minimum)
 
     Timestep scale handling:
-    Eq. 6 is scale-invariant (M_t = 1 iff (A+l) >= t/T). Flow-matching
-    trainers (Flux/SD3/Anima/Lumina/Hunyuan) divide timesteps by 1000 before
-    returning them (t in [0, 1]), whereas DDPM trainers keep them in [0, T].
-    The caller must pass ``flow_matching=True`` when timesteps are in [0, 1]
-    so they are rescaled to [0, T] before the comparison. Without this,
-    flow-matching trainers would always produce an all-ones mask
-    (wavelet_mask_ratio stuck at 1.0).
+    Eq. 6 is scale-invariant (M_t = 1 iff (A+l) >= t/T). Anima and MOSS
+    return timesteps as sigma in [0, 1]; DDPM trainers and Flux/SD3/Lumina/
+    Hunyuan return them in [0, T] (e.g. Flux: sigmas * 1000). The caller must
+    pass ``flow_matching=True`` only when timesteps are in [0, 1] (train_network:
+    ``huber_sigmas(timesteps) is not None``) so they are rescaled to [0, T]
+    before the comparison. A [0, 1] input without it gives an all-ones mask;
+    a [0, T] input with it gives an all-zero mask (no loss at all).
 
     Args:
         A: Wavelet attention map of shape (B, H, W), values in [0, 1]
@@ -10061,12 +10121,10 @@ def get_wavelet_mask(
     A_f32 = A.to(dtype=torch.float32, device=device)
 
     # Normalize timesteps to the [0, T] scale.
-    # Flow-matching trainers (Flux/SD3/Anima/Lumina/Hunyuan) divide timesteps by
-    # 1000 before returning them (t in [0, 1]), whereas DDPM trainers keep them in
-    # [0, T]. Eq. 6 is scale-invariant: M_t = 1 iff T*(A+l) >= t, i.e. iff
-    # (A+l) >= t/T. When flow_matching=True, rescale t from [0, 1] to [0, T] so
-    # the comparison is correct. Without this, flow-matching trainers would
-    # always produce an all-ones mask (wavelet_mask_ratio stuck at 1.0).
+    # Anima and MOSS return timesteps as sigma in [0, 1]; DDPM trainers and
+    # Flux/SD3/Lumina/Hunyuan return them in [0, T]. Eq. 6 is scale-invariant:
+    # M_t = 1 iff T*(A+l) >= t, i.e. iff (A+l) >= t/T. When flow_matching=True
+    # (timesteps in [0, 1]), rescale t to [0, T] so the comparison is correct.
     t_f32 = timesteps.to(dtype=torch.float32, device=device)
     if flow_matching:
         t_scaled = t_f32 * float(T)

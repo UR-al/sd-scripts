@@ -698,9 +698,11 @@ def train(args):
                 # flow matching loss: this is different from SD3
                 target = noise - latents
 
-                # calculate loss
+                # calculate loss (timesteps = 1000 * sigma, as flux_train.py passes them; huber_c=None crashed the huber
+                # / smooth_l1 loss types)
+                huber_c = train_util.get_huber_threshold_if_needed(args, timesteps, noise_scheduler)
                 loss = train_util.conditional_loss(
-                    model_pred.float(), target.float(), reduction="none", loss_type=args.loss_type, huber_c=None, scale=float(args.loss_scale)
+                    model_pred.float(), target.float(), reduction="none", loss_type=args.loss_type, huber_c=huber_c, scale=float(args.loss_scale)
                 )
                 if weighting is not None:
                     loss = loss * weighting

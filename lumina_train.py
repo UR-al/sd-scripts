@@ -769,9 +769,11 @@ def train(args):
                 # flow matching loss
                 target = latents - noise
 
-                # calculate loss
+                # calculate loss. The huber schedule reads the noise level: noisy_model_input = (1 - sigma) * latents +
+                # sigma * noise with timesteps = 1000 * sigma (lumina_train_util.get_noisy_model_input_and_timesteps),
+                # so timesteps as the Lumina LoRA trainer passes them; 1000 - timesteps reversed the schedule
                 huber_c = train_util.get_huber_threshold_if_needed(
-                    args, 1000 - timesteps, noise_scheduler
+                    args, timesteps, noise_scheduler
                 )
                 loss = train_util.conditional_loss(
                     model_pred.float(), target.float(), args.loss_type, "none", huber_c, scale=float(args.loss_scale)

@@ -264,7 +264,9 @@ def test_validate_micro_batch_args():
                                         patch_topology_dynamic_weighting="gradnorm")) == []
     warns = validate_micro_batch_args(ns(anima_micro_batch_max_tokens=20000, antithetic_timestep_sampling=True,
                                          flow_use_ot=True, qmc_timestep_sampling="sobol", stratified_timestep_sampling=False))
-    assert len(warns) == 3 and all("within each chunk" in w for w in warns), warns
+    # QMC is not warned about: its sequence advances across calls, so the chunks share one sequence
+    assert len(warns) == 2 and all("within each chunk" in w for w in warns), warns
+    assert not any("qmc" in w for w in warns), warns
     assert "validate_micro_batch_args(args)" in inspect.getsource(AnimaNetworkTrainer.assert_extra_args)
 
 

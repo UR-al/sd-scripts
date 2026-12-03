@@ -13,6 +13,9 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+# precedence conflicts already reported by the timestep sampler ("QMC (sobol)" / "antithetic")
+_STRATIFIED_IGNORED_WARNED = set()
+
 
 def prepare_scheduler_for_custom_training(noise_scheduler, device):
     # upgrade scheduler precision for Grokking
@@ -367,6 +370,36 @@ class _QMCSequenceManager:
             self._draw_count = target
 
 
+# Base uniforms are clamped to [eps, 1 - eps] before the normal quantile, so a QMC point or a stratified draw of exactly
+# 0 or 1 maps to |z| <= 5.2 instead of infinity (same eps as library/timestep_presets.py).
+_NORMAL_ICDF_EPS = 1e-7
+
+
+def standard_normal_icdf(u: torch.Tensor) -> torch.Tensor:
+    """Phi^-1(u): the N(0, 1) quantile of base uniforms ``u`` (float32, on u's device).
+
+    This is how a QMC point or a stratified uniform becomes the z ~ N(0, 1) that the plain random branch draws with
+    torch.normal / torch.randn, so every normal-based scheme (sigmoid, logit_normal, shift, flux_shift) keeps its
+    distribution. torch.logit is the inverse CDF of the *logistic* distribution: sigmoid(scale * logit(u)) is u for
+    scale 1.0 (the uniform distribution instead of sigmoid(N(0, 1))) and a wrong distribution for any other scale.
+    Computed in float64 (ndtri stays accurate in the tails, unlike sqrt(2) * erfinv(2u - 1) in float32); on a device
+    without float64 (MPS, some XPUs) the batch-sized vector goes through the CPU."""
+    if u.device.type in ("cpu", "cuda"):
+        u64 = u.to(torch.float64)
+    else:
+        u64 = u.to(device="cpu", dtype=torch.float64)
+    z = torch.special.ndtri(u64.clamp(_NORMAL_ICDF_EPS, 1.0 - _NORMAL_ICDF_EPS))
+    return z.to(device=u.device, dtype=torch.float32)
+
+
+def stratified_uniforms(n: int, device: Union[str, torch.device] = "cpu") -> torch.Tensor:
+    """``n`` base uniforms, one in each stratum [k/n, (k+1)/n) at a random offset, the strata randomly permuted over the
+    batch so every position is marginally U(0, 1) (float32 on ``device``). Push the result through a scheme's inverse
+    CDF (standard_normal_icdf for the normal-based schemes) to get a stratified sample of that scheme."""
+    perm = torch.randperm(n, device=device).to(torch.float32)
+    return (perm + torch.rand(n, device=device)) / n
+
+
 def compute_density_for_timestep_sampling(
     weighting_scheme: str,
     batch_size: int,
@@ -392,36 +425,52 @@ def compute_density_for_timestep_sampling(
     https://github.com/huggingface/diffusers/pull/8528.
     SD3 paper reference: https://arxiv.org/abs/2403.03206v1.
 
+    Every scheme is a deterministic transform of one base variate: z ~ N(0, 1)
+    for the normal-based schemes ("logit_normal": sigmoid(mean + std * z),
+    "sigmoid": sigmoid(scale * z)) and u ~ U(0, 1) for "mode" and "uniform".
+    The variance-reduction methods only replace how that base variate is drawn;
+    a uniform base u becomes z through the normal quantile z = Phi^-1(u)
+    (:func:`standard_normal_icdf`), so each method keeps the scheme's marginal
+    distribution exactly.
+
     Variance-reduction methods (precedence order is ``antithetic`` then
     ``qmc`` then ``stratified``; antithetic and qmc compose, see below):
 
     * ``antithetic=True``: the base randomness is drawn as mirrored pairs
-      ((z, -z) for logit_normal, (u, 1-u) for mode/uniform) before applying the
-      same deterministic transform, preserving the marginal distribution while
-      reducing sampling variance. Most effective at small batch sizes (4-8).
-      Odd batch sizes are handled by truncating the last mirrored pair.
+      ((z, -z) for logit_normal/sigmoid, (u, 1-u) for mode/uniform) before
+      applying the same deterministic transform, preserving the marginal
+      distribution while reducing sampling variance. Most effective at small
+      batch sizes (4-8). Odd batch sizes are handled by truncating the last
+      mirrored pair. Pairs live inside one call: with ``batch_size`` 1 it is
+      dropped (the plain random draw, bit for bit).
 
-    * ``qmc="sobol"|"halton"``: use a low-discrepancy (quasi-random) sequence for
-      the base uniform. These sequences fill [0,1] more uniformly than
-      pseudo-random numbers, yielding faster convergence than iid (and often
-      better than stratified at moderate batch sizes). The sequence advances
-      across batches via a global counter, so over many steps the entire
-      timestep range is covered with minimal discrepancy. Composes with the
-      deterministic distribution transform and any shift.
+    * ``qmc="sobol"|"halton"`` (or a ``*_jittered`` variant): use a
+      low-discrepancy (quasi-random) sequence for the base uniform. These
+      sequences fill [0,1] more uniformly than pseudo-random numbers, yielding
+      faster convergence than iid (and often better than stratified at moderate
+      batch sizes). The sequence advances across calls via a global counter
+      (:class:`_QMCSequenceManager`), so over many steps the entire timestep
+      range is covered with minimal discrepancy - also with ``batch_size`` 1,
+      where each call takes the next point of the sequence (consecutive steps /
+      gradient-accumulation micro-steps are spread over the range). Composes
+      with the deterministic distribution transform and any shift.
 
     * ``stratified=True``: the unit interval is partitioned into ``batch_size``
-      equal strata and one uniform is drawn inside each stratum. This guarantees
-      coverage of the whole timestep range every batch and scales better than
-      antithetic as batch size grows (variance ~1/B^3 vs ~1/B). Works for any
-      batch size including odd. Only applies to the *base* uniform variate, so
-      it composes with the deterministic distribution transform and any shift.
+      equal strata and one uniform is drawn inside each stratum, the strata
+      randomly permuted over the batch (:func:`stratified_uniforms`). This
+      guarantees coverage of the whole timestep range every batch and scales
+      better than antithetic as batch size grows (variance ~1/B^3 vs ~1/B).
+      Works for any batch size including odd, and for every scheme (the
+      stratified uniform goes through the scheme's inverse CDF). With
+      ``batch_size`` 1 there is one stratum, so it is dropped (the plain random
+      draw, bit for bit).
 
     Antithetic + QMC composition
     ----------------------------
     Unlike stratified, antithetic and qmc are not mutually exclusive: when
-    both are set, ``batch_size // 2`` low-discrepancy points are drawn and each
-    is mirrored as ``(u, 1-u)`` (for uniform/mode) or ``(z, -z)`` (for
-    logit_normal/sigmoid, where ``z = logit(u)``). This "antithetic QMC"
+    both are set, ``ceil(batch_size / 2)`` low-discrepancy points are drawn and
+    each is mirrored as ``(u, 1-u)`` (for uniform/mode) or ``(z, -z)`` (for
+    logit_normal/sigmoid, where ``z = Phi^-1(u)``). This "antithetic QMC"
     combines Sobol's space-filling property with pairwise variance
     cancellation, and is strictly better than either method alone in many
     settings. Odd batch sizes truncate the last mirrored pair. Only ``qmc``
@@ -453,11 +502,12 @@ def compute_density_for_timestep_sampling(
     Returns:
         Tensor of shape (batch_size,) of base variates in [0, 1] on ``device``.
     """
-    # Short-circuit: a single sample cannot benefit from any variance reduction.
+    # Short-circuit: the within-batch methods need two rows (antithetic has no partner for a single row, stratified has a
+    # single stratum = a plain uniform draw), so one row takes the plain random draw below, bit for bit. QMC is kept: its
+    # sequence position lives across calls, so one point per call still spreads consecutive steps over the range.
     if batch_size <= 1:
         antithetic = False
         stratified = False
-        qmc = None
 
     # Resolve precedence: antithetic composes with qmc (antithetic-QMC). Only
     # qmc-vs-stratified and antithetic-vs-stratified conflict (both qmc and
@@ -465,78 +515,49 @@ def compute_density_for_timestep_sampling(
     # entirely and cannot compose with either). Warn on conflicts.
     if stratified and (qmc is not None or antithetic):
         winner = "QMC (%s)" % qmc if qmc is not None else "antithetic"
-        logger.warning(
-            "Both %s and stratified timestep sampling were requested; "
-            "%s takes precedence and stratified is ignored." % (winner, winner)
-        )
+        if winner not in _STRATIFIED_IGNORED_WARNED:  # once per process, not once per forward
+            _STRATIFIED_IGNORED_WARNED.add(winner)
+            logger.warning(
+                "Both %s and stratified timestep sampling were requested; "
+                "%s takes precedence and stratified is ignored." % (winner, winner)
+            )
         stratified = False
 
     n_pairs = (batch_size + 1) // 2 if antithetic else batch_size
 
-    # QMC produces base uniforms in [0,1]; apply the same deterministic transform.
-    # When antithetic is also set, draw only n_pairs points and mirror them
-    # (antithetic-QMC composition: combines low-discrepancy coverage with
-    # pairwise variance cancellation).
+    # Base uniforms from a variance-reduction source (None: the plain random draw of each scheme below, unchanged).
+    # When antithetic is also set, QMC draws only n_pairs points and they are mirrored (antithetic-QMC composition:
+    # combines low-discrepancy coverage with pairwise variance cancellation).
+    u_base = None
     if qmc is not None:
         qmc_mgr = _QMCSequenceManager(method=qmc, seed=qmc_seed, rank=rank)
         u_base = qmc_mgr.draw(n_pairs, device=device)
+    elif stratified:
+        u_base = stratified_uniforms(batch_size, device)  # antithetic is off here, so n_pairs == batch_size
 
-    if weighting_scheme == "logit_normal":
-        # See 3.1 in the SD3 paper ($rf/lognorm(0.00,1.00)$).
-        if qmc is not None:
-            # Map the low-discrepancy uniform through the inverse-CDF (logit)
-            # to get a low-discrepancy sample under the logit-normal distribution.
-            z = torch.logit(u_base.clamp(1e-7, 1 - 1e-7))
-            if antithetic:
-                # Antithetic-QMC: mirror the standardized z so the pair is
-                # symmetric about the mean.
-                z = torch.cat([z, -z])[:batch_size]
-            u = torch.nn.functional.sigmoid(logit_mean + logit_std * z)
+    if weighting_scheme in ("logit_normal", "sigmoid"):
+        # Normal-based schemes: z ~ N(0, 1), from the normal quantile of the base uniform when there is one.
+        if u_base is not None:
+            z = standard_normal_icdf(u_base)
         else:
+            z = torch.normal(mean=0.0, std=1.0, size=(n_pairs,), device=device)
+        if antithetic:
             # Mirror the standardized z so the pair is symmetric about the mean.
-            z = torch.normal(mean=0.0, std=1.0, size=(n_pairs,), device=device)
-            if antithetic:
-                z = torch.cat([z, -z])[:batch_size]
+            z = torch.cat([z, -z])[:batch_size]
+        if weighting_scheme == "logit_normal":
+            # See 3.1 in the SD3 paper ($rf/lognorm(0.00,1.00)$).
             u = torch.nn.functional.sigmoid(logit_mean + logit_std * z)
-    elif weighting_scheme == "mode":
-        if qmc is not None:
-            if antithetic:
-                # Antithetic-QMC: mirror the base uniform before the transform.
-                u_base = torch.cat([u_base, 1.0 - u_base])[:batch_size]
-            u = 1 - u_base - mode_scale * (torch.cos(math.pi * u_base / 2) ** 2 - 1 + u_base)
         else:
-            u = torch.rand(size=(n_pairs,), device=device)
-            if antithetic:
-                u = torch.cat([u, 1.0 - u])[:batch_size]
-            u = 1 - u - mode_scale * (torch.cos(math.pi * u / 2) ** 2 - 1 + u)
-    elif weighting_scheme == "sigmoid":
-        # XLabs-AI style: sigma = sigmoid(scale * z).
-        if qmc is not None:
-            z = torch.logit(u_base.clamp(1e-7, 1 - 1e-7))
-            if antithetic:
-                # Antithetic-QMC: mirror the standardized z.
-                z = torch.cat([z, -z])[:batch_size]
-            u = torch.sigmoid(sigmoid_scale * z)
-        else:
-            z = torch.normal(mean=0.0, std=1.0, size=(n_pairs,), device=device)
-            if antithetic:
-                z = torch.cat([z, -z])[:batch_size]
+            # XLabs-AI style: sigma = sigmoid(scale * z).
             u = torch.sigmoid(sigmoid_scale * z)
     else:
-        # "uniform" (and any unknown scheme falls back to uniform).
-        if qmc is not None:
-            if antithetic:
-                # Antithetic-QMC: mirror the base uniform.
-                u_base = torch.cat([u_base, 1.0 - u_base])[:batch_size]
-            u = u_base
-        elif stratified:
-            # One uniform per equal-width stratum: guarantees full [0,1] coverage.
-            edges = torch.arange(batch_size, device=device, dtype=torch.float32)
-            u = (edges + torch.rand(batch_size, device=device)) / batch_size
-        else:
-            u = torch.rand(size=(n_pairs,), device=device)
-            if antithetic:
-                u = torch.cat([u, 1.0 - u])[:batch_size]
+        # "mode", "uniform" (and any unknown scheme falls back to uniform): u ~ U(0, 1).
+        u = u_base if u_base is not None else torch.rand(size=(n_pairs,), device=device)
+        if antithetic:
+            # Mirror the base uniform before the transform.
+            u = torch.cat([u, 1.0 - u])[:batch_size]
+        if weighting_scheme == "mode":
+            u = 1 - u - mode_scale * (torch.cos(math.pi * u / 2) ** 2 - 1 + u)
     return u
 
 
@@ -961,7 +982,8 @@ def add_custom_train_arguments(parser: argparse.ArgumentParser, support_weighted
         "sigmoid/mode) and any shift. Preserves the marginal timestep distribution while reducing "
         "sampling variance; most effective at small batch sizes (4-8). Note: with gradient "
         "accumulation or multi-GPU (DDP) the pairing may be split across micro-batches/ranks, "
-        "reducing the variance-reduction benefit. / "
+        "reducing the variance-reduction benefit. With one row per forward (batch size 1) it does "
+        "nothing (the plain draw, bit for bit). / "
         "フローマッチングで対称（アンチセティック）なタイムステップサンプリングを有効にする",
     )
     parser.add_argument(
@@ -971,9 +993,12 @@ def add_custom_train_arguments(parser: argparse.ArgumentParser, support_weighted
         "partitioned into batch_size equal strata and one uniform is drawn inside each, guaranteeing "
         "full coverage of the timestep range every batch. Scales better than antithetic as batch "
         "size grows (variance ~1/B^3 vs ~1/B) and works for any batch size including odd. Only "
-        "applies to the base uniform variate, so it composes with the distribution transform and "
-        "shift. If both this and --qmc_timestep_sampling are set, qmc takes precedence and "
-        "stratified is ignored. / "
+        "applies to the base uniform variate, which goes through the scheme's inverse CDF "
+        "(the normal quantile for sigmoid/logit_normal/shift/flux_shift), so it composes with "
+        "the distribution transform and shift. The strata are formed within one forward: with "
+        "batch size 1 it does nothing (the plain draw, bit for bit). If both this and "
+        "--qmc_timestep_sampling or --antithetic_timestep_sampling are set, those take "
+        "precedence and stratified is ignored. / "
         "フローマッチングで層化（ストラティファイド）タイムステップサンプリングを有効にする",
     )
     parser.add_argument(
@@ -986,9 +1011,12 @@ def add_custom_train_arguments(parser: argparse.ArgumentParser, support_weighted
         "pseudo-random numbers. These sequences fill [0,1] more uniformly, yielding faster "
         "convergence than iid (and often better than stratified at moderate batch sizes). "
         "The sequence advances across batches via a global counter, so over many steps the "
-        "entire timestep range is covered with minimal discrepancy. Composes with the "
-        "distribution transform and shift. Antithetic and qmc compose (antithetic-QMC: "
-        "batch_size//2 low-discrepancy points are drawn and mirrored); only qmc and "
+        "entire timestep range is covered with minimal discrepancy; this also holds at batch "
+        "size 1 (each forward takes the next point, so the micro-steps of one gradient "
+        "accumulation are spread over the range). Composes with the distribution transform "
+        "(the point goes through the scheme's inverse CDF: the normal quantile for "
+        "sigmoid/logit_normal/shift/flux_shift) and shift. Antithetic and qmc compose (antithetic-QMC: "
+        "ceil(batch_size/2) low-discrepancy points are drawn and mirrored); only qmc and "
         "stratified conflict (qmc wins, a warning is logged). DDP-safe: each rank "
         "offsets its scramble seed by its process index so ranks draw from different "
         "scrambled sequences (no duplicate points). The sequence position is "

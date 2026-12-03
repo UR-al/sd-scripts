@@ -11,7 +11,9 @@ from typing import Optional
 
 import torch
 
-from library import flux_train_utils, timestep_presets
+from accelerate import PartialState
+
+from library import custom_train_functions, flux_train_utils, timestep_presets
 
 NUM_TRAIN_TIMESTEPS = 1000
 TIMESTEP_CHOICES = ["moss", "sigma", "uniform", "sigmoid", "shift"]
@@ -41,12 +43,33 @@ class MossSigmaSampler:
         index = torch.multinomial(self.pmf.float(), batch, replacement=True)  # CPU RNG (seeded by the trainer)
         return ((index + 1).float() / NUM_TRAIN_TIMESTEPS).to(device)
 
+    def sample_at(self, u: torch.Tensor, device) -> torch.Tensor:
+        """The pmf's inverse CDF at base uniforms u in [0, 1] (QMC / stratified / antithetic): index j is chosen for
+        cdf[j-1] <= u < cdf[j], i.e. with probability pmf[j], the distribution sample() draws."""
+        cdf = self.pmf.cumsum(0)
+        last = int(torch.nonzero(self.pmf > 0).max())
+        index = torch.searchsorted(cdf, (u.detach().to("cpu", torch.float64) * cdf[-1]).contiguous(), right=True)
+        return ((index.clamp(max=last) + 1).float() / NUM_TRAIN_TIMESTEPS).to(device)
+
 
 def get_noisy_model_input_and_timesteps(args, noise_scheduler, latents, noise, device, dtype, sampler: Optional[MossSigmaSampler],
                                         fixed_timesteps=None, is_train=True):
     """-> (noisy input in ``dtype``, timesteps = 1000*sigma fp32 [B], sigmas fp32 [B,1,1,1])."""
     if fixed_timesteps is None and is_train and args.timestep_sampling == "moss":
-        fixed_timesteps = sampler.sample(latents.shape[0], device) * NUM_TRAIN_TIMESTEPS
+        bsz = latents.shape[0]
+        antithetic = getattr(args, "antithetic_timestep_sampling", False)
+        stratified = getattr(args, "stratified_timestep_sampling", False)
+        qmc = getattr(args, "qmc_timestep_sampling", None)
+        if qmc is not None or (bsz > 1 and (antithetic or stratified)):
+            # The variance-reduction flags act on the base uniform (as in flux_train_utils): pairs / strata within the
+            # batch, a QMC sequence across steps; the pmf's inverse CDF keeps the moss distribution.
+            u = custom_train_functions.compute_density_for_timestep_sampling(
+                "uniform", bsz, antithetic=antithetic, stratified=stratified, qmc=qmc,
+                qmc_seed=getattr(args, "qmc_seed", 0), device="cpu",
+                rank=PartialState().process_index if qmc is not None else 0)
+            fixed_timesteps = sampler.sample_at(u, device) * NUM_TRAIN_TIMESTEPS
+        else:
+            fixed_timesteps = sampler.sample(bsz, device) * NUM_TRAIN_TIMESTEPS
     if fixed_timesteps is not None:
         fixed_timesteps = torch.as_tensor(fixed_timesteps, device=device).float()
     noisy, timesteps, sigmas = flux_train_utils.get_noisy_model_input_and_timesteps(

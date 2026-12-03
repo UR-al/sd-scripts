@@ -825,11 +825,32 @@ def get_noisy_model_input_and_timesteps(
     num_timesteps = noise_scheduler.config.num_train_timesteps
     sigmas = None
 
-    # Resolve variance-reduction flags. Precedence: antithetic > qmc > stratified.
+    # Resolve variance-reduction flags. Every scheme below takes its base draw from the canonical density function when
+    # one is set (precedence there: antithetic and qmc compose, either wins over stratified with a warning), so a QMC
+    # point or stratified uniform goes through the scheme's own inverse CDF and keeps its distribution.
     antithetic = getattr(args, "antithetic_timestep_sampling", False) and is_train and fixed_timesteps is None
     stratified = getattr(args, "stratified_timestep_sampling", False) and is_train and fixed_timesteps is None
     qmc = getattr(args, "qmc_timestep_sampling", None) if (is_train and fixed_timesteps is None) else None
     qmc_seed = getattr(args, "qmc_seed", 0)
+    # DDP rank: each rank offsets its QMC scramble seed so the ranks draw different low-discrepancy points.
+    qmc_rank = PartialState().process_index if qmc is not None else 0
+    # Antithetic pairs and strata are formed within one call, so one row keeps the plain draw of its branch (bit for
+    # bit); a QMC sequence advances across calls, so it acts at one row too.
+    variance_reduced = qmc is not None or (bsz > 1 and (antithetic or stratified))
+
+    def variance_reduced_draw(scheme):
+        # "uniform": u ~ U(0,1); "sigmoid": sigmoid(sigmoid_scale * z) with z = Phi^-1(u).
+        return custom_train_functions.compute_density_for_timestep_sampling(
+            weighting_scheme=scheme,
+            batch_size=bsz,
+            antithetic=antithetic,
+            stratified=stratified,
+            qmc=qmc,
+            qmc_seed=qmc_seed,
+            device=device,
+            sigmoid_scale=args.sigmoid_scale,
+            rank=qmc_rank,
+        )
 
     if fixed_timesteps is not None:
         timesteps = fixed_timesteps
@@ -837,22 +858,10 @@ def get_noisy_model_input_and_timesteps(
         noisy_model_input = sigmas * latents + (1.0 - sigmas) * noise
     elif args.timestep_sampling == "uniform" or args.timestep_sampling == "sigmoid":
         # Simple random t-based noise sampling
-        if antithetic:
-            sigmas = custom_train_functions.compute_antithetic_sigmas(
-                bsz, args.timestep_sampling, device, sigmoid_scale=args.sigmoid_scale
-            )
-        elif qmc is not None:
-            sigmas = custom_train_functions.compute_density_for_timestep_sampling(
-                args.timestep_sampling, bsz, qmc=qmc, qmc_seed=qmc_seed, device=device, sigmoid_scale=args.sigmoid_scale
-            )
-        elif stratified and args.timestep_sampling == "uniform":
-            edges = torch.arange(bsz, device=device, dtype=torch.float32)
-            sigmas = (edges + torch.rand(bsz, device=device)) / bsz
-        elif stratified and args.timestep_sampling == "sigmoid":
-            edges = torch.arange(bsz, device=device, dtype=torch.float32)
-            u = (edges + torch.rand(bsz, device=device)) / bsz
-            z = torch.logit(u.clamp(1e-6, 1 - 1e-6)) / args.sigmoid_scale
-            sigmas = torch.sigmoid(args.sigmoid_scale * z)
+        if variance_reduced:
+            # Antithetic / QMC / stratified base, then the distribution transform (sigmoid(scale * Phi^-1(u)) for
+            # "sigmoid", identity for "uniform"): the same marginal distribution as the random draws below.
+            sigmas = variance_reduced_draw(args.timestep_sampling)
         elif args.timestep_sampling == "sigmoid":
             # https://github.com/XLabs-AI/x-flux/tree/main
             sigmas = torch.sigmoid(args.sigmoid_scale * torch.randn((bsz,), device=device))
@@ -862,19 +871,8 @@ def get_noisy_model_input_and_timesteps(
         timesteps = sigmas * num_timesteps
     elif args.timestep_sampling == "shift":
         shift = args.discrete_flow_shift
-        if antithetic:
-            sigmas = custom_train_functions.compute_antithetic_sigmas(
-                bsz, "sigmoid", device, sigmoid_scale=args.sigmoid_scale
-            )
-        elif qmc is not None:
-            sigmas = custom_train_functions.compute_density_for_timestep_sampling(
-                "sigmoid", bsz, qmc=qmc, qmc_seed=qmc_seed, device=device, sigmoid_scale=args.sigmoid_scale
-            )
-        elif stratified:
-            edges = torch.arange(bsz, device=device, dtype=torch.float32)
-            u = (edges + torch.rand(bsz, device=device)) / bsz
-            z = torch.logit(u.clamp(1e-6, 1 - 1e-6)) / args.sigmoid_scale
-            sigmas = torch.sigmoid(args.sigmoid_scale * z)
+        if variance_reduced:
+            sigmas = variance_reduced_draw("sigmoid")
         else:
             sigmas = torch.randn(bsz, device=device)
             sigmas = sigmas * args.sigmoid_scale  # larger scale for more uniform sampling
@@ -882,15 +880,8 @@ def get_noisy_model_input_and_timesteps(
         sigmas = (sigmas * shift) / (1 + (shift - 1) * sigmas)
         timesteps = sigmas * num_timesteps
     elif args.timestep_sampling == "nextdit_shift":
-        if antithetic:
-            sigmas = custom_train_functions.compute_antithetic_sigmas(bsz, "uniform", device)
-        elif qmc is not None:
-            sigmas = custom_train_functions.compute_density_for_timestep_sampling(
-                "uniform", bsz, qmc=qmc, qmc_seed=qmc_seed, device=device
-            )
-        elif stratified:
-            edges = torch.arange(bsz, device=device, dtype=torch.float32)
-            sigmas = (edges + torch.rand(bsz, device=device)) / bsz
+        if variance_reduced:
+            sigmas = variance_reduced_draw("uniform")
         else:
             sigmas = torch.rand((bsz,), device=device)
         sigmas = torch.clamp(sigmas, min=1e-7).to(device)
@@ -899,19 +890,8 @@ def get_noisy_model_input_and_timesteps(
 
         timesteps = sigmas * num_timesteps
     elif args.timestep_sampling == "flux_shift":
-        if antithetic:
-            sigmas = custom_train_functions.compute_antithetic_sigmas(
-                bsz, "sigmoid", device, sigmoid_scale=args.sigmoid_scale
-            )
-        elif qmc is not None:
-            sigmas = custom_train_functions.compute_density_for_timestep_sampling(
-                "sigmoid", bsz, qmc=qmc, qmc_seed=qmc_seed, device=device, sigmoid_scale=args.sigmoid_scale
-            )
-        elif stratified:
-            edges = torch.arange(bsz, device=device, dtype=torch.float32)
-            u = (edges + torch.rand(bsz, device=device)) / bsz
-            z = torch.logit(u.clamp(1e-6, 1 - 1e-6)) / args.sigmoid_scale
-            sigmas = torch.sigmoid(args.sigmoid_scale * z)
+        if variance_reduced:
+            sigmas = variance_reduced_draw("sigmoid")
         else:
             sigmas = torch.randn(bsz, device=device)
             sigmas = sigmas * args.sigmoid_scale  # larger scale for more uniform sampling
@@ -922,23 +902,21 @@ def get_noisy_model_input_and_timesteps(
         timesteps = sigmas * num_timesteps
     elif args.timestep_sampling == "hump":
         # Inverted parabola distribution centered at hump_center
-        if (
-            getattr(args, "antithetic_timestep_sampling", False)
-            or getattr(args, "stratified_timestep_sampling", False)
-            or getattr(args, "qmc_timestep_sampling", None) is not None
-        ) and is_train:
-            logger.warning(
-                "--antithetic_timestep_sampling / --stratified_timestep_sampling / "
-                "--qmc_timestep_sampling is set but timestep_sampling='hump' uses a multinomial "
-                "draw that cannot honor pairing, stratification, or low-discrepancy sequences; "
-                "the flag(s) are ignored for this branch."
-            )
         num_points = num_timesteps
         x = torch.linspace(0, 1, num_points, device=device)
         probabilities = -7.7 * ((x - args.hump_center) ** 2) + 2
         probabilities = probabilities.clamp(min=0)
         probabilities /= probabilities.sum()
-        indices = torch.multinomial(probabilities.unsqueeze(0).expand(bsz, -1), 1).squeeze(-1)
+        if variance_reduced:
+            # Inverse CDF of the same discrete distribution at variance-reduced base uniforms: index i is chosen for
+            # cdf[i-1] <= u * cdf[-1] < cdf[i], i.e. with probability probabilities[i], as torch.multinomial draws it.
+            # (u * cdf[-1] can round up to cdf[-1]: the index is capped at the last point with nonzero probability.)
+            cdf = torch.cumsum(probabilities, dim=0)
+            last_positive = (probabilities > 0).cumsum(0).argmax()
+            u = variance_reduced_draw("uniform").to(device=cdf.device, dtype=cdf.dtype)
+            indices = torch.minimum(torch.searchsorted(cdf, (u * cdf[-1]).contiguous(), right=True), last_positive)
+        else:
+            indices = torch.multinomial(probabilities.unsqueeze(0).expand(bsz, -1), 1).squeeze(-1)
         sigmas = x[indices]
         timesteps = sigmas * num_timesteps
     else:
@@ -950,12 +928,12 @@ def get_noisy_model_input_and_timesteps(
             logit_mean=args.logit_mean,
             logit_std=args.logit_std,
             mode_scale=args.mode_scale,
-            antithetic=getattr(args, "antithetic_timestep_sampling", False) and is_train,
-            stratified=getattr(args, "stratified_timestep_sampling", False) and is_train,
-            qmc=getattr(args, "qmc_timestep_sampling", None) if is_train else None,
-            qmc_seed=getattr(args, "qmc_seed", 0),
+            antithetic=antithetic,
+            stratified=stratified,
+            qmc=qmc,
+            qmc_seed=qmc_seed,
             device=device,
-            rank=PartialState().process_index if getattr(args, "qmc_timestep_sampling", None) is not None else 0,
+            rank=qmc_rank,
         )
         indices = (u * num_timesteps).long().clamp(0, len(noise_scheduler.timesteps) - 1)
         timesteps = noise_scheduler.timesteps.to(device=device)[indices]

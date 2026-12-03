@@ -26,6 +26,11 @@ def args():
     args.discrete_flow_shift = 3.1582
     args.ip_noise_gamma = None
     args.ip_noise_gamma_random_strength = False
+    # a MagicMock attribute is truthy: without these the sampler takes the antithetic / QMC / stratified draw
+    args.antithetic_timestep_sampling = False
+    args.stratified_timestep_sampling = False
+    args.qmc_timestep_sampling = None
+    args.qmc_seed = 0
     return args
 
 

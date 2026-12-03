@@ -883,6 +883,7 @@ def train(args):
 
     loss_recorder = train_util.EMARecorder()
     val_loss_recorder = train_util.EMARecorder()
+    val_l2_loss_recorder = train_util.EMARecorder()  # loss/average_val_loss_l2 (only with a non-L2 --loss_type)
     rate_tracker = train_util.RateTracker()
 
     if args.edm2_loss_weighting:
@@ -901,6 +902,7 @@ def train(args):
         accelerator.print("Validating バリデーション処理...")
         total_loss = 0.0
         total_samples = 0
+        total_l2_loss = 0.0  # a non-L2 --loss_type: the L2 loss as well, comparable across loss types
 
         # set eval
         for m in training_models:
@@ -1011,9 +1013,14 @@ def train(args):
                     noise_pred = noise_pred.to(dtype=torch.float64)
                     target = target.to(dtype=torch.float64)
 
-                    loss = train_util.conditional_loss(noise_pred, target, "l2", "none", None)
+                    # the training --loss_type with its huber threshold (as the training step computes it)
+                    huber_c = train_util.get_huber_threshold_if_needed(args, timesteps, noise_scheduler)
+                    loss = train_util.conditional_loss(noise_pred, target, args.loss_type, "none", huber_c, scale=float(args.loss_scale))
                     loss = loss.mean()
                     total_loss += loss.item() * current_batch_size
+                    if args.loss_type != "l2":
+                        l2_loss = train_util.conditional_loss(noise_pred, target, "l2", "none", None).mean()
+                        total_l2_loss += l2_loss.item() * current_batch_size
 
                 total_samples += current_batch_size
 
@@ -1027,7 +1034,13 @@ def train(args):
         for m in training_models:
             m.train()
             
-        return current_val_loss, average_val_loss, {"loss/current_val_loss": current_val_loss, "loss/average_val_loss": average_val_loss}
+        val_logs = {"loss/current_val_loss": current_val_loss, "loss/average_val_loss": average_val_loss}
+        if args.loss_type != "l2" and total_samples > 0:
+            current_val_loss_l2 = total_l2_loss / (total_samples * len(timesteps_list))
+            val_l2_loss_recorder.add(current_val_loss_l2)
+            val_logs["loss/current_val_loss_l2"] = current_val_loss_l2
+            val_logs["loss/average_val_loss_l2"] = val_l2_loss_recorder.average
+        return current_val_loss, average_val_loss, val_logs
 
     current_val_loss, average_val_loss, val_logs = calculate_val_loss(0)
     if current_val_loss is not None:

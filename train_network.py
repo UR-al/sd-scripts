@@ -100,6 +100,78 @@ def tlora_mask_alpha_from_args(net_kwargs) -> float:
     return next(iter(given.values()), 1.0)
 
 
+def validation_loss_elements(args, noise_pred: torch.Tensor, target: torch.Tensor, timesteps: torch.Tensor,
+                             noise_scheduler, sigmas: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """The element-wise validation loss: the training --loss_type with its huber threshold and --loss_scale, computed as
+    NetworkTrainer.process_batch computes the training loss (`timesteps` as get_noise_pred_and_target returned them,
+    `sigmas` as NetworkTrainer.huber_sigmas gives them), and nothing else - no weighting, masks, multipliers or auxiliary
+    terms. With loss_type l2 this is the L2 loss validation always used (conditional_loss ignores the threshold and the
+    scale for l2)."""
+    huber_c = train_util.get_huber_threshold_if_needed(args, timesteps, noise_scheduler, sigmas=sigmas)
+    return train_util.conditional_loss(noise_pred, target, args.loss_type, "none", huber_c,
+                                       scale=float(getattr(args, "loss_scale", 1.0)))
+
+
+def val_loss_also_l2(args) -> bool:
+    """With a --loss_type other than l2 the validation also logs the L2 loss (loss/current_val_loss_l2,
+    loss/average_val_loss_l2, loss/val_l2/t<T>), so runs with different loss types stay comparable."""
+    return getattr(args, "loss_type", "l2") != "l2"
+
+
+# Options that only act between the rows of one forward. With one row per forward they change nothing, and gradient
+# accumulation does not pair rows across micro-steps. Checked against every trainer path 2026-12-03 (name, why); the
+# timestep entries rely on the samplers taking the plain draw for one row (custom_train_functions.
+# compute_density_for_timestep_sampling, flux_train_utils / lumina_train_util get_noisy_model_input_and_timesteps).
+# Not listed: --qmc_timestep_sampling (its sequence advances across calls, so one point per step still spreads the steps
+# over the range) and --adaptive_timestep_sampling (it learns across steps).
+BATCH_ONE_NOOP_OPTIONS = (
+    ("contrastive_flow_matching",
+     "its negatives are the other rows of the same forward (process_batch needs latents.size(0) > 1)"),
+    ("flow_use_ot",
+     "optimal transport re-pairs noise and latents within one forward; every trainer skips it for one row"),
+    ("antithetic_timestep_sampling",
+     "the mirrored pairs are formed within one draw; a 1-row draw is the plain timestep draw"),
+    ("stratified_timestep_sampling",
+     "the strata are formed within one draw; a 1-row draw has one stratum and is the plain timestep draw"),
+    ("antithetic_noise_pairing",
+     "the (eps, -eps) pairs are formed within one forward; apply_antithetic_noise_pairing returns a single row as drawn"),
+    ("anchor_snr_weighting",
+     "the gate is normalised to mean 1 over the forward's rows, so a single row gets weight 1 (for any SNR above 1e-8)"),
+    ("adv_snr_weighting",
+     "the gate is normalised to mean 1 over the forward's rows, so a single row gets weight 1 (for any SNR above 1e-6)"),
+)
+
+
+def max_rows_per_forward(args, train_dataset_group) -> int:
+    """The most rows (images x repeats) one training forward can hold: the largest bucket batch of the training datasets
+    (its batch size, or what is left of its bucket when that is less). A dataset without a bucket batch list (a
+    --dataset_class dataset) counts the larger of its batch_size and --train_batch_size. Token-budget micro-batching
+    and --step_rows only cut bucket batches, never join two, so no forward holds more."""
+    datasets = getattr(train_dataset_group, "datasets", None) or [train_dataset_group]
+    rows = 0
+    for ds in datasets:
+        delegate = getattr(ds, "dreambooth_dataset_delegate", None)  # FineTuning / ControlNet datasets delegate
+        src = ds if delegate is None else delegate
+        indices = getattr(src, "all_buckets_indices", None) or getattr(src, "buckets_indices", None)
+        buckets = getattr(src, "batch_buckets", None)
+        if not indices or buckets is None:
+            rows = max(rows, int(getattr(ds, "batch_size", 0) or 0), int(getattr(args, "train_batch_size", 1) or 1))
+            continue
+        for bi in indices:
+            left = len(buckets[bi.bucket_index]) - bi.batch_index * bi.bucket_batch_size
+            rows = max(rows, min(int(bi.bucket_batch_size), left))
+    return rows
+
+
+def batch_one_noop_messages(args, rows_per_forward: int) -> List[str]:
+    """One warning per BATCH_ONE_NOOP_OPTIONS option that is set when every forward has one row; [] otherwise."""
+    if rows_per_forward != 1:
+        return []
+    return [f"--{name} has no effect with one row per forward (dataset batch_size 1; gradient accumulation does not"
+            f" change that): {why}. Drop it, or train with batch_size > 1"
+            for name, why in BATCH_ONE_NOOP_OPTIONS if getattr(args, name, None)]
+
+
 class NetworkTrainer:
     def __init__(self):
         self.precision_reporter = None
@@ -678,6 +750,14 @@ class NetworkTrainer:
             if args.debiased_estimation_loss:
                 loss = apply_debiased_estimation(loss, timesteps, noise_scheduler, args.v_parameterization)
         return loss
+
+    def huber_sigmas(self, timesteps: torch.Tensor) -> Optional[torch.Tensor]:
+        """`sigmas=` for train_util.get_huber_threshold_if_needed on the timesteps get_noise_pred_and_target returned.
+        Trainers that return them already as the noise level sigma in [0, 1] (Anima, MOSS: hf_timesteps_in_sigma /
+        anchor_timesteps_in_sigma, set by the trainer itself, so also when an entry point such as anima_train_addift.py
+        or anima_train_leco.py sets no args._anima_model) hand them over as sigma; the others (num_train_timesteps
+        units: SD / SDXL, Flux, SD3, Lumina, HunyuanImage) None, and the schedule reads their timesteps as before."""
+        return timesteps if (self.hf_timesteps_in_sigma or self.anchor_timesteps_in_sigma) else None
 
     def setup_hf_objective(self, args):
         """Resolve the High-Frequency Token latent loss config from args.
@@ -1657,9 +1737,14 @@ class NetworkTrainer:
 
         if is_train:
             if args.differential_guidance:
-                target = noise_pred + (float(args.differential_guidance_scale) * (target - noise_pred))
+                # The new target is a constant (ai-toolkit builds it under torch.no_grad()): with the prediction detached
+                # the L2 gradient is scale x the plain one; built from the live prediction it moved with the prediction
+                # and the gradient was scale^2 x the plain one.
+                prediction = noise_pred.detach()
+                target = prediction + (float(args.differential_guidance_scale) * (target - prediction))
 
-            huber_c = train_util.get_huber_threshold_if_needed(args, timesteps, noise_scheduler)
+            huber_c = train_util.get_huber_threshold_if_needed(args, timesteps, noise_scheduler,
+                                                               sigmas=self.huber_sigmas(timesteps))
             loss = train_util.conditional_loss(noise_pred, target, args.loss_type, "none", huber_c, scale=float(args.loss_scale))
             if weighting is not None:
                 loss = loss * weighting
@@ -1690,18 +1775,17 @@ class NetworkTrainer:
             if self.wavelet_masking_enabled and self._noisy_latents is not None:
                 with torch.no_grad():
                     A = train_util.compute_wavelet_attention_map(self._noisy_latents, self.wavelet_dwt)
-                    # Flow-matching trainers (Flux/SD3/Anima/Lumina/Hunyuan) return
-                    # timesteps in [0, 1]; DDPM trainers return them in [0, T].
-                    # get_adaptive_model_type() is the explicit discriminator
-                    # (overridden to "flow_matching" by all flow trainers, defaults
-                    # to "ddpm" in the base class).
-                    is_flow_matching = self.get_adaptive_model_type(args) == "flow_matching"
+                    # Only Anima and MOSS return timesteps as sigma in [0, 1]; SD / SDXL, Flux, SD3, Lumina and
+                    # HunyuanImage return them in num_train_timesteps units (Flux: sigmas * 1000), although the
+                    # last four are flow-matching models. The unit flag of the huber schedule (huber_sigmas)
+                    # decides whether get_wavelet_mask rescales t to [0, T].
+                    timesteps_in_sigma = self.huber_sigmas(timesteps) is not None
                     M = train_util.get_wavelet_mask(
                         A,
                         l=float(getattr(args, "wavelet_mask_l_bound", 0.3)),
                         T=noise_scheduler.config.num_train_timesteps,
                         timesteps=timesteps,
-                        flow_matching=is_flow_matching,
+                        flow_matching=timesteps_in_sigma,
                     )
                 # M shape: (B, 1, H, W), loss shape: (B, C, H, W) or (B, seq_len)
                 if loss.ndim == 4 and loss.shape[2:] == M.shape[2:]:
@@ -1716,7 +1800,9 @@ class NetworkTrainer:
                     )
                     self._wavelet_mask_ratio = 0.0
         else:
-                loss = train_util.conditional_loss(noise_pred, target, "l2", "none", None)
+                # the training --loss_type (and its huber threshold), without the training-only terms, as validation does
+                loss = validation_loss_elements(args, noise_pred, target, timesteps, noise_scheduler,
+                                                sigmas=self.huber_sigmas(timesteps))
 
         # --- Token-level hard mining: reweight spatial tokens by detached per-token difficulty ---
         if is_train and getattr(args, "token_mining", False):
@@ -1985,9 +2071,11 @@ class NetworkTrainer:
         train_text_encoder=True,
         train_unet=True,
         timesteps_list: list = [50, 350, 500, 650, 950]
-    ) -> torch.Tensor:
+    ) -> tuple:
         """
-        Process a batch for the network to determine val loss
+        Process a batch for the network to determine val loss: (the mean over timesteps_list of the batch-mean loss with
+        the training --loss_type, {timestep: that loss}, None) - with a --loss_type other than l2 the third item is the
+        same pair for the L2 loss (validation_loss_elements; no training-only terms either way).
         """
         total_loss = 0.0 
         with torch.no_grad():
@@ -2064,10 +2152,13 @@ class NetworkTrainer:
 
             batch_size = latents.shape[0]
             per_t_step_losses = []
+            with_l2 = val_loss_also_l2(args)  # a non-L2 --loss_type: the L2 loss as well, comparable across loss types
+            total_l2_loss = 0.0
+            per_t_step_l2_losses = []
             for fixed_timesteps in timesteps_list:
                 timesteps = torch.full((batch_size,), fixed_timesteps, dtype=torch.long, device=latents.device)
                 # sample noise, call unet, get target
-                noise_pred, target, _, _, _ = self.get_noise_pred_and_target(
+                noise_pred, target, model_timesteps, _, _ = self.get_noise_pred_and_target(
                     args,
                     accelerator,
                     noise_scheduler,
@@ -2087,16 +2178,27 @@ class NetworkTrainer:
                 noise_pred = noise_pred.to(dtype=torch.float64)
                 target = target.to(dtype=torch.float64)
 
-                loss = train_util.conditional_loss(noise_pred, target, "l2", "none", None)
+                # the training --loss_type with its huber threshold (timesteps as the model got them, as in training)
+                loss = validation_loss_elements(args, noise_pred, target, model_timesteps, noise_scheduler,
+                                                sigmas=self.huber_sigmas(model_timesteps))
                 loss = loss.mean(dim=list(range(1, loss.ndim)))  # mean over all dims except batch
                 loss = loss.mean()
                 total_loss += loss
                 per_t_step_losses.append(loss)
+                if with_l2:
+                    l2_loss = train_util.conditional_loss(noise_pred, target, "l2", "none", None)
+                    l2_loss = l2_loss.mean(dim=list(range(1, l2_loss.ndim))).mean()
+                    total_l2_loss += l2_loss
+                    per_t_step_l2_losses.append(l2_loss)
 
         average_loss = total_loss / len(timesteps_list)
         per_timestep_losses = {t: l.detach().item() for t, l in zip(timesteps_list, per_t_step_losses)}
+        l2_losses = None  # loss_type l2: the loss above is the L2 loss
+        if with_l2:
+            l2_losses = (total_l2_loss / len(timesteps_list),
+                         {t: l.detach().item() for t, l in zip(timesteps_list, per_t_step_l2_losses)})
 
-        return average_loss, per_timestep_losses
+        return average_loss, per_timestep_losses, l2_losses
 
     def cast_text_encoder(self, args):
         return True  # default for other than HunyuanImage
@@ -2178,6 +2280,9 @@ class NetworkTrainer:
         total_samples = 0
         per_timestep_total_loss = {}
         per_timestep_total_samples = {}
+        total_l2_loss = 0.0  # the L2 companion of a non-L2 --loss_type (process_val_batch's third item)
+        l2_samples = 0
+        per_timestep_total_l2_loss = {}
         with torch.no_grad():
             validation_steps = min(int(args.max_validation_steps), len(val_dataloader)) if args.max_validation_steps is not None else len(val_dataloader)
             val_dataloader_seed = random.randint(global_step, 0x7FFFFFFF)
@@ -2199,16 +2304,23 @@ class NetworkTrainer:
                 else:
                     current_batch_size = 1
 
-                loss, batch_per_t_losses = self.process_val_batch(batch, text_encoders, unet, network, vae, noise_scheduler, vae_dtype,
+                result = self.process_val_batch(batch, text_encoders, unet, network, vae, noise_scheduler, vae_dtype,
                                               weight_dtype, accelerator, args, text_encoding_strategy, tokenize_strategy,
                                               train_text_encoder=train_text_encoder,
                                               timesteps_list=timesteps_list)
+                loss, batch_per_t_losses = result[0], result[1]
+                l2_result = result[2] if len(result) > 2 else None  # a non-L2 --loss_type: (L2 loss, {t: L2 loss})
                 total_loss += loss.detach().item() * current_batch_size
                 total_samples += current_batch_size
                 # Accumulate per-timestep losses
                 for t, t_loss in batch_per_t_losses.items():
                     per_timestep_total_loss[t] = per_timestep_total_loss.get(t, 0.0) + t_loss * current_batch_size
                     per_timestep_total_samples[t] = per_timestep_total_samples.get(t, 0) + current_batch_size
+                if l2_result is not None:
+                    l2_samples += current_batch_size
+                    total_l2_loss += l2_result[0].detach().item() * current_batch_size
+                    for t, t_loss in l2_result[1].items():
+                        per_timestep_total_l2_loss[t] = per_timestep_total_l2_loss.get(t, 0.0) + t_loss * current_batch_size
             current_val_loss = total_loss / total_samples if total_samples > 0 else 0.0
             val_loss_recorder.add(current_val_loss)
 
@@ -2219,6 +2331,16 @@ class NetworkTrainer:
             for t in per_timestep_total_loss
         }
         logs = {"loss/current_val_loss": current_val_loss, "loss/average_val_loss": average_val_loss, **per_timestep_avg}
+        if l2_samples > 0:
+            # a non-L2 --loss_type: the L2 validation loss too, so runs with different loss types stay comparable
+            if getattr(self, "_val_l2_loss_recorder", None) is None:
+                self._val_l2_loss_recorder = train_util.EMARecorder()
+            current_val_loss_l2 = total_l2_loss / l2_samples
+            self._val_l2_loss_recorder.add(current_val_loss_l2)
+            logs["loss/current_val_loss_l2"] = current_val_loss_l2
+            logs["loss/average_val_loss_l2"] = self._val_l2_loss_recorder.average
+            logs.update({f"loss/val_l2/t{int(t)}": per_timestep_total_l2_loss[t] / l2_samples
+                         for t in per_timestep_total_l2_loss})
 
         self.restore_rng_state(rng_states, accelerator)
 
@@ -2464,6 +2586,9 @@ class NetworkTrainer:
         # 0 / N, and the options that couple the rows of one forward (a pack is several forwards) refused / warned about;
         # the process count is checked again once the accelerator exists
         for message in micro_batch.step_rows_messages(args):
+            logger.warning(message)
+        # options that act only between the rows of one forward, set while every forward has one row (warn once)
+        for message in batch_one_noop_messages(args, max_rows_per_forward(args, train_dataset_group)):
             logger.warning(message)
 
         # acceleratorを準備する
@@ -3826,6 +3951,7 @@ class NetworkTrainer:
 
         loss_recorder = train_util.EMARecorder()
         val_loss_recorder = train_util.EMARecorder()
+        self._val_l2_loss_recorder = train_util.EMARecorder()  # loss/average_val_loss_l2 (only with a non-L2 --loss_type)
         rate_tracker = train_util.RateTracker()
 
         if args.edm2_loss_weighting:

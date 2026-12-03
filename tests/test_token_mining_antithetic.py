@@ -873,10 +873,13 @@ class TestStratifiedWithShift:
         s = self._run("shift", stratified=True)
         # Invert the shift to recover the base sigmas.
         recovered = s / (r - (r - 1.0) * s)
-        recovered_sorted, _ = recovered.sort()
-        # Each recovered sigma must fall in its own stratum.
+        # The shift base is sigmoid(sigmoid_scale * z), z = Phi^-1(u): the strata are in u = Phi(logit(sigma) / scale),
+        # not in sigma (a stratified sigma would be the uniform distribution, the 2026-12-03 logit bug).
+        u = torch.special.ndtr(torch.logit(recovered.double().clamp(1e-12, 1 - 1e-12)) / 1.0)
+        u_sorted, _ = u.sort()
+        # Each recovered base uniform must fall in its own stratum.
         for i in range(8):
-            assert i / 8 <= recovered_sorted[i].item() <= (i + 1) / 8 + 1e-4
+            assert i / 8 - 1e-4 <= u_sorted[i].item() <= (i + 1) / 8 + 1e-4
 
 
 # ---------------------------------------------------------------------------

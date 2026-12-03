@@ -618,7 +618,8 @@ def train(args):
                 model_pred = model_pred.to(dtype=torch.float64)
 
                 # Loss (keep float64 throughout, matching the float64 upcasts above)
-                huber_c = train_util.get_huber_threshold_if_needed(args, timesteps, None)
+                # Huber schedules over the flow noise level sigma in [0, 1] (no noise scheduler here)
+                huber_c = train_util.get_huber_threshold_if_needed(args, timesteps, None, sigmas=sigmas)
                 loss = train_util.conditional_loss(model_pred, target, args.loss_type, "none", huber_c)
 
                 if weighting is not None:
