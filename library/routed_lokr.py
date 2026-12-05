@@ -144,10 +144,19 @@ class RoutedLokrConfig:
     # and frozen; only the new experts frozen_experts..K-1 train.
     parent_path: str = ""
     frozen_experts: int = 0
+    # routed_group_steps (library/routed_group_steps.py): every optimizer step is gradient_accumulation_steps
+    # micro-batches of one route; routed_expert_ratio (needs it): one weight per trainable expert, the extra
+    # "boost" windows train that expert only (shared branch and dora_scale get no gradient)
+    group_steps: bool = False
+    expert_ratio: Optional[Tuple[float, ...]] = None
 
     @property
     def num_experts(self) -> int:
         return len(self.triggers)
+
+    @property
+    def trainable_experts(self) -> Tuple[int, ...]:
+        return tuple(range(int(self.frozen_experts), self.num_experts))
 
     def is_frozen_expert(self, expert_id: int) -> bool:
         return 0 <= int(expert_id) < int(self.frozen_experts)
@@ -275,6 +284,35 @@ def parse_config(kw: dict) -> RoutedLokrConfig:
     if expert_lr_ratio <= 0:
         raise _err(f"expert_lr_ratio={expert_lr_ratio}: must be > 0", f"expert_lr_ratio={expert_lr_ratio}: 0보다 커야 합니다")
 
+    group_steps = _bool(kw, "routed_group_steps", False)
+    raw_ratio = kw.get("routed_expert_ratio")
+    tokens: List[str] = []
+    if isinstance(raw_ratio, str):
+        text = raw_ratio.strip()
+        if (text.startswith("[") and text.endswith("]")) or (text.startswith("(") and text.endswith(")")):
+            text = text[1:-1]
+        if text.strip() and text.strip().lower() != "none":
+            tokens = [s.strip().strip("'\"") for s in text.split(",")]
+    elif isinstance(raw_ratio, (list, tuple)):
+        tokens = [str(s).strip() for s in raw_ratio]
+    if any(not t for t in tokens):
+        raise _err(f"routed_expert_ratio={raw_ratio!r}: an empty weight (e.g. '1,,2' or a trailing comma)",
+                   f"routed_expert_ratio={raw_ratio!r}: 빈 가중치가 있습니다(예: '1,,2' 또는 끝의 쉼표)")
+    ratio_items = _csv_tuple(raw_ratio, "routed_expert_ratio")
+    expert_ratio: Optional[Tuple[float, ...]] = None
+    if ratio_items is not None and not (len(ratio_items) == 1 and ratio_items[0].lower() == "none"):
+        try:
+            expert_ratio = tuple(float(s) for s in ratio_items)
+        except ValueError:
+            raise _err(f"routed_expert_ratio={kw.get('routed_expert_ratio')!r}: expected comma-separated numbers",
+                       f"routed_expert_ratio={kw.get('routed_expert_ratio')!r}: 쉼표로 구분된 숫자여야 합니다") from None
+        if not all(math.isfinite(w) and w > 0 for w in expert_ratio):
+            raise _err(f"routed_expert_ratio={list(expert_ratio)}: every weight must be a finite number > 0",
+                       f"routed_expert_ratio={list(expert_ratio)}: 모든 가중치는 0보다 큰 유한한 수여야 합니다")
+        if not group_steps:
+            raise _err("routed_expert_ratio needs routed_group_steps=true (the ratio is counted in grouped steps)",
+                       "routed_expert_ratio 는 routed_group_steps=true 와 함께만 쓸 수 있습니다(비율을 묶음 스텝으로 셉니다)")
+
     values: Dict[str, Any] = dict(
         triggers=triggers,
         labels=labels,
@@ -300,6 +338,8 @@ def parse_config(kw: dict) -> RoutedLokrConfig:
         shared_lr=shared_lr,
         expert_lr=expert_lr,
         expert_lr_ratio=float(expert_lr_ratio),
+        group_steps=group_steps,
+        expert_ratio=expert_ratio,
     )
     if parent_path:
         from library import routed_lokr_append
@@ -308,6 +348,15 @@ def parse_config(kw: dict) -> RoutedLokrConfig:
         if values["artist"] and values["artist"] in values["triggers"]:
             raise _err(f"routed_artist={values['artist']!r} cannot also be one of routed_triggers",
                        f"공통 작가 토큰({values['artist']!r})은 라우팅 트리거와 겹칠 수 없습니다")
+    if expert_ratio is not None:
+        trainable = list(values["triggers"][int(values.get("frozen_experts", 0) or 0):])
+        if len(expert_ratio) != len(trainable):
+            raise _err(f"routed_expert_ratio has {len(expert_ratio)} weights, expected {len(trainable)}: one per trainable"
+                       f" expert {trainable}" + (" (append mode: the parent's frozen experts are not counted)"
+                                                  if values.get("frozen_experts") else ""),
+                       f"routed_expert_ratio 의 가중치 개수({len(expert_ratio)})가 학습하는 전문가 수({len(trainable)},"
+                       f" {trainable})와 다릅니다" + (" (추가 학습: 얼린 부모 전문가는 세지 않음)"
+                                                   if values.get("frozen_experts") else ""))
     return RoutedLokrConfig(**values)
 
 
@@ -836,6 +885,17 @@ def _define_module():
                 logger.warning(f"routed-lokr {self.lora_name}: no routed expert set; using shared adapter only (-1)")
             return (-1,)
 
+        def _expert_only(self) -> bool:
+            """routed_expert_ratio boost window (set with the route by lycoris_algo_fixes.set_route_experts, hoisted as
+            `_hx_xonly` under block compile like `_hx_route`; kept until after the checkpointed backward)."""
+            if torch.compiler.is_compiling():
+                hx = self.__dict__.get("_hx_xonly")
+                if hx is not None:
+                    return bool(hx)
+            from library import lycoris_algo_fixes as laf
+
+            return laf.get_route_expert_only(self.mask_group_id)
+
         def _base_forward(self, x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
             if torch.compiler.is_compiling() and not (args or kwargs):
                 w = self.get_org_weight_for_compute(x.device)
@@ -913,10 +973,21 @@ def _define_module():
                     f"{self.lora_name}: expert_id={expert_id} out of range [-1, {self.num_experts - 1}]"
                     f" / 전문가 번호 {expert_id} 가 허용 범위 [-1, {self.num_experts - 1}] 밖입니다"
                 )
+            expert_only = expert_id >= 0 and self._expert_only()
             if delta_s is None:
-                delta_s = self.shared.delta_weight()
+                if expert_only:
+                    # routed_expert_ratio boost window: the shared branch takes part in the forward without a graph
+                    # (grad stays None); the expert and its expert_dora_delta train as usual
+                    with torch.no_grad():
+                        delta_s = self.shared.delta_weight()
+                else:
+                    delta_s = self.shared.delta_weight()
+            elif expert_only:
+                delta_s = delta_s.detach()
             delta_e = self.experts[expert_id].delta_weight() if expert_id >= 0 else None
             m_s = self.dora_scale if self.wd else None
+            if expert_only and m_s is not None:
+                m_s = m_s.detach()  # dora_scale: no gradient on a boost window either
             dm_e = (
                 self.expert_dora_delta[expert_id]
                 if (self.wd and self.expert_dora_delta is not None and expert_id >= 0)

@@ -4134,6 +4134,13 @@ class DatasetGroup(torch.utils.data.ConcatDataset):
             self.num_reg_images += dataset.num_reg_images
             self.num_val_images += dataset.num_val_images
 
+    def __getitem__(self, idx):
+        if isinstance(idx, tuple):  # a routed_group_steps sampler tuple (library/routed_group_steps.py)
+            from library import routed_group_steps
+
+            return routed_group_steps.fetch_example(self, super().__getitem__, idx)
+        return super().__getitem__(idx)
+
     def add_replacement(self, str_from, str_to):
         for dataset in self.datasets:
             dataset.add_replacement(str_from, str_to)

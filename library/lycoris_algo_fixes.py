@@ -1533,6 +1533,8 @@ def mixed_timestep_chunk() -> bool:
 
 # Routed-LoKr per-micro-step expert routing (library/routed_lokr.py)
 _ROUTED_EXPERT_IDS: Dict[int, Tuple[int, ...]] = {}
+# routed_expert_ratio boost window: the routed forward detaches the shared branch and dora_scale (expert-only step)
+_ROUTED_EXPERT_ONLY: Dict[int, bool] = {}
 # Tensor equality is elementwise, including equality through weakrefs. Key by identity instead.
 _ROUTED_EXPERT_PARAMS: "weakref.WeakValueDictionary[int, nn.Parameter]" = weakref.WeakValueDictionary()
 _ROUTED_STEP_SNAP: Dict[int, List[Tuple[dict, bool, Any]]] = {}
@@ -1575,6 +1577,10 @@ def get_route_experts(group_id: int = 0) -> Optional[Tuple[int, ...]]:
     return _ROUTED_EXPERT_IDS.get(int(group_id))
 
 
+def get_route_expert_only(group_id: int = 0) -> bool:
+    return bool(_ROUTED_EXPERT_ONLY.get(int(group_id), False))
+
+
 def mixed_route_chunk() -> bool:
     """True while the current micro-step's rows route to different experts (B > 1 mixed batch): run eager."""
     return any(len(set(v)) > 1 for v in _ROUTED_EXPERT_IDS.values())
@@ -1585,9 +1591,20 @@ def mixed_block_compile_chunk() -> bool:
     return mixed_timestep_chunk() or mixed_route_chunk()
 
 
-def _hoist_route_step(modules, ids: Tuple[int, ...]) -> None:
+def _shared_trainable(m) -> bool:
+    """The routed module's shared branch or dora_scale trains (False in append mode, where the parent is frozen)."""
+    ps = list(m.shared.parameters())
+    if getattr(m, "dora_scale", None) is not None:
+        ps.append(m.dora_scale)
+    return any(p.requires_grad for p in ps)
+
+
+def _hoist_route_step(modules, ids: Tuple[int, ...], expert_only: bool = False) -> None:
     """Block compile: store the single expert index on each RoutedLokrModule as `_hx_route` so dynamo compiles at most
-    one Block graph per expert choice; pop `_hx_route` on mixed B > 1 chunks (which run eager via mixed_route_chunk)."""
+    one Block graph per expert choice; pop `_hx_route` on mixed B > 1 chunks (which run eager via mixed_route_chunk).
+    With routed_expert_ratio the boost flag is hoisted as `_hx_xonly` (True/False) for single-route chunks; it is
+    False on a boost step whose shared branch is frozen anyway (append mode), so that step reuses the base graph.
+    Without routed_expert_ratio `_hx_xonly` is never set."""
     single = len(set(ids)) == 1
     e0 = int(ids[0]) if single and ids else None
     for m in modules:
@@ -1595,10 +1612,17 @@ def _hoist_route_step(modules, ids: Tuple[int, ...]) -> None:
             m.__dict__["_hx_route"] = e0
         else:
             m.__dict__.pop("_hx_route", None)
+        ratio = getattr(getattr(m, "cfg", None), "expert_ratio", None) is not None
+        if ratio and single and e0 is not None:
+            m.__dict__["_hx_xonly"] = bool(expert_only) and _shared_trainable(m)
+        else:
+            m.__dict__.pop("_hx_xonly", None)
 
 
-def set_route_experts(network, expert_ids) -> None:
-    """Set the routed expert id(s) (in -1..K-1) for this forward + checkpointed backward recompute."""
+def set_route_experts(network, expert_ids, expert_only: bool = False) -> None:
+    """Set the routed expert id(s) (in -1..K-1) for this forward + checkpointed backward recompute. expert_only=True
+    (a routed_expert_ratio boost window, library/routed_group_steps.py): the shared branch and dora_scale get no
+    gradient; only a trainable expert id may be given."""
     mods = _routed_lokr_modules(network) if network is not None else []
     if isinstance(expert_ids, int):
         ids = (int(expert_ids),)
@@ -1608,6 +1632,12 @@ def set_route_experts(network, expert_ids) -> None:
         ids = tuple(int(v) for v in expert_ids)
     if not ids:
         raise ValueError("routed-lokr: set_route_experts requires at least one expert id / 최소 1개 이상의 전문가 인덱스가 필요합니다")
+    expert_only = bool(expert_only)
+    if expert_only and any(v < 0 for v in ids):
+        raise ValueError(
+            f"routed-lokr: an expert-only step needs expert ids >= 0, got {list(ids)}"
+            f" / routed-lokr: 전문가 전용 스텝에는 0 이상의 전문가 인덱스가 필요합니다({list(ids)})"
+        )
     if mods:
         K = int(mods[0].num_experts)
         bad = [v for v in ids if not (-1 <= v < K)]
@@ -1619,26 +1649,38 @@ def set_route_experts(network, expert_ids) -> None:
         groups = {int(getattr(m, "mask_group_id", 0)) for m in mods}
         for g in groups:
             _ROUTED_EXPERT_IDS[g] = ids
+            if expert_only:
+                _ROUTED_EXPERT_ONLY[g] = True
+            else:
+                _ROUTED_EXPERT_ONLY.pop(g, None)
         if BLOCK_COMPILE:
-            _hoist_route_step(mods, ids)
+            _hoist_route_step(mods, ids, expert_only)
     else:
         _ROUTED_EXPERT_IDS[0] = ids
+        if expert_only:
+            _ROUTED_EXPERT_ONLY[0] = True
+        else:
+            _ROUTED_EXPERT_ONLY.pop(0, None)
 
 
 def clear_route_experts(network=None) -> None:
-    """Clear the routed expert id(s) after accelerator.backward (and after sampling)."""
+    """Clear the routed expert id(s) (and the expert-only flag) after accelerator.backward (and after sampling)."""
     if network is None:
         _ROUTED_EXPERT_IDS.clear()
+        _ROUTED_EXPERT_ONLY.clear()
         return
     mods = _routed_lokr_modules(network)
     if not mods:
         _ROUTED_EXPERT_IDS.clear()
+        _ROUTED_EXPERT_ONLY.clear()
         return
     groups = {int(getattr(m, "mask_group_id", 0)) for m in mods}
     for g in groups:
         _ROUTED_EXPERT_IDS.pop(g, None)
+        _ROUTED_EXPERT_ONLY.pop(g, None)
     for m in mods:
         m.__dict__.pop("_hx_route", None)
+        m.__dict__.pop("_hx_xonly", None)
 
 
 def _hoist_tsm_step(modules, ints: List[int]) -> None:
@@ -4254,6 +4296,7 @@ def _split_routed_optimizer_groups(
             _ROUTED_EXPERT_PARAMS[id(p)] = p
         _add_group(ex_params, expert_lr_val, f"unet_expert_{e}", is_dora=False)
         _add_group(ex_dora, expert_lr_val, f"unet_expert_{e}_dora", is_dora=True)
+    _register_expert_only_step_freeze(rl_mods)
 
     frozen_note = ""
     if int(getattr(rcfg, "frozen_experts", 0) or 0):
@@ -4264,6 +4307,19 @@ def _split_routed_optimizer_groups(
         f" (shared lr={shared_lr_val:g}, expert lr={expert_lr_val:g}, DoRA wd=0.0){frozen_note}"
     )
     return out_groups, (out_descs if descs is not None else None)
+
+
+def _register_expert_only_step_freeze(rl_mods) -> None:
+    """routed_expert_ratio: an expert-only (boost) step leaves every shared / dora_scale grad None; registering them
+    with the routed step hooks keeps `group['step']` of unet_shared / unet_shared_dora frozen in that step (CAME counts
+    the step before it skips None grads). Without routed_expert_ratio nothing is registered (behaviour unchanged)."""
+    if not rl_mods or not getattr(rl_mods[0].cfg, "expert_ratio", None):
+        return
+    for m in rl_mods:
+        for p in m.shared.parameters():
+            _ROUTED_EXPERT_PARAMS[id(p)] = p
+        if m.dora_scale is not None:
+            _ROUTED_EXPERT_PARAMS[id(m.dora_scale)] = m.dora_scale
 
 
 def _after_routed_lokr_created(network, args, cfg: dict, logger=logger) -> None:
@@ -4287,6 +4343,7 @@ def _after_routed_lokr_created(network, args, cfg: dict, logger=logger) -> None:
         if m.expert_dora_delta is not None:
             for p in m.expert_dora_delta:
                 _ROUTED_EXPERT_PARAMS[id(p)] = p
+    _register_expert_only_step_freeze(mods)
     _ensure_routed_step_hooks()
     cfg["routed_lokr"] = True
     summ = routed_lokr.size_summary(mods)
@@ -4299,6 +4356,16 @@ def _after_routed_lokr_created(network, args, cfg: dict, logger=logger) -> None:
         f" ~{summ['file_fp16_gib']:.2f} GiB fp16 file); compiled rebuild"
         f" {'on' if routed_lokr._ROUTED_REBUILD.enabled else 'off'}"
     )
+    if c.expert_ratio is not None:
+        others = sorted({type(m).__name__ for m in _all_loras(network) if not routed_lokr.is_routed_lokr(m)})
+        if others:
+            # e.g. train_norm=True / module_algo_map: boost windows would still train them (no route, no freeze)
+            raise routed_lokr._err(
+                f"routed_expert_ratio: the network also has {others} modules, which boost windows cannot hold still"
+                " (set train_norm=False, no module_algo_map)",
+                f"routed_expert_ratio: 네트워크에 {others} 모듈도 있습니다. 부스트 묶음에서 고정할 수 없습니다"
+                "(train_norm=False, module_algo_map 없이)",
+            )
     if c.parent_path:
         from library import routed_lokr_append
 

@@ -1566,7 +1566,10 @@ class NetworkTrainer:
         """
         if getattr(self, "_lycoris_fix_on", False) and getattr(self, "_lycoris_fix_algo", "") == "routed-lokr":
             if "route_expert_ids" in batch and batch["route_expert_ids"] is not None:
-                self._lycoris_fixes.set_route_experts(accelerator.unwrap_model(network), batch["route_expert_ids"])
+                self._lycoris_fixes.set_route_experts(
+                    accelerator.unwrap_model(network), batch["route_expert_ids"],
+                    expert_only=bool(batch.get("routed_expert_only", False)),  # routed_expert_ratio boost window
+                )
         with torch.no_grad():
             if "latents" in batch and batch["latents"] is not None:
                 latents = typing.cast(torch.FloatTensor, batch["latents"].to(device=accelerator.device))
@@ -2338,6 +2341,7 @@ class NetworkTrainer:
         use_dreambooth_method = args.in_json is None
         use_user_config = args.dataset_config is not None
 
+        self._routed_seed_given = args.seed is not None and args.seed != -1  # args_set_seed replaces None / -1
         train_util.args_set_seed(args)
 
         tokenize_strategy = self.get_tokenize_strategy(args)
@@ -2422,6 +2426,24 @@ class NetworkTrainer:
                 train_util.resolve_dataset_route_triggers(train_dataset_group, self._routed_lokr_cfg)
                 if val_dataset_group is not None:
                     train_util.resolve_dataset_route_triggers(val_dataset_group, self._routed_lokr_cfg)
+                if self._routed_lokr_cfg.group_steps:
+                    # routed_group_steps / routed_expert_ratio (library/routed_group_steps.py): refuse what it cannot
+                    # plan and show the windows per route before the models load
+                    from library import routed_group_steps
+
+                    routed_group_steps.check_args(args, train_dataset_group, self._routed_lokr_cfg,
+                                                  seed_given=self._routed_seed_given)
+                    _rgs_counts = routed_group_steps.window_counts(
+                        {r: len(v) for r, v in routed_group_steps.rows_by_route(
+                            routed_group_steps.index_routes(train_dataset_group)).items()},
+                        args.gradient_accumulation_steps, self._routed_lokr_cfg.expert_ratio,
+                        self._routed_lokr_cfg.trainable_experts,
+                    )
+                    self._routed_group_counts = _rgs_counts
+                    for _line in routed_group_steps.summary_lines(
+                        _rgs_counts, self._routed_lokr_cfg, args.gradient_accumulation_steps
+                    ):
+                        logger.info(_line)
         if args.log_caption_tag_dropout:
             logger.info("Enabling caption tag dropout logging for datasets...")
             for ds in train_dataset_group.datasets:
@@ -2509,6 +2531,11 @@ class NetworkTrainer:
         logger.info(f"preparing accelerator")
         accelerator = train_util.prepare_accelerator(args)
         logger.info(f"prepared accelerator on {accelerator.device}")
+        if getattr(self._routed_lokr_cfg, "group_steps", False):
+            from library import routed_group_steps
+
+            # refuse a multi-process run before the models load (routed_group_steps plans one batch stream)
+            routed_group_steps.check_args(args, train_dataset_group, self._routed_lokr_cfg, accelerator.num_processes)
         is_main_process = accelerator.is_main_process
         cuda_memory.apply_memory_fraction(args, accelerator.device)  # before the models reach the GPU
         memlog = cuda_memory.MemLog(accelerator.device)
@@ -2774,6 +2801,10 @@ class NetworkTrainer:
          ) = train_util.prepare_optimizer(args, network, accelerator)
         if self._lycoris_fix_on:
             self._lycoris_fix_reapply_tsm_stage(network)  # prepare_optimizer_params unfroze the TSM experts
+        if getattr(self._routed_lokr_cfg, "group_steps", False):
+            from library import routed_group_steps
+
+            routed_group_steps.check_optimizer(optimizer, self._routed_lokr_cfg)  # routed_expert_ratio boost freeze
 
         # prepare dataloader
         # strategies are set here because they cannot be referenced in another process. Copy them with the dataset
@@ -2794,6 +2825,17 @@ class NetworkTrainer:
         if hasattr(train_dataset_group, "attach_epoch_value"):
             train_dataset_group.attach_epoch_value(current_epoch)
 
+        # routed_group_steps (library/routed_group_steps.py): the sampler yields one epoch of route windows of
+        # gradient_accumulation_steps micro-batches (len = windows x G, so the step counts below count windows)
+        routed_window_sampler = None
+        if getattr(self._routed_lokr_cfg, "group_steps", False):
+            from library import routed_group_steps
+
+            routed_group_steps.check_args(args, train_dataset_group, self._routed_lokr_cfg, accelerator.num_processes)
+            routed_window_sampler = routed_group_steps.RoutedWindowSampler(
+                train_dataset_group, self._routed_lokr_cfg, args.gradient_accumulation_steps, args.seed, current_epoch
+            )
+
         # the epoch loop's refreshes (--cache_aug_refresh_epochs) write new variants into this process's dataset, which
         # persistent workers would not see (review 2026-11-05)
         refreshes_train_dataset = aug_refresh_epochs > 0 and (
@@ -2803,7 +2845,8 @@ class NetworkTrainer:
         train_dataloader = torch.utils.data.DataLoader(
             train_dataset_group,
             batch_size=1,
-            shuffle=True,
+            shuffle=routed_window_sampler is None,
+            sampler=routed_window_sampler,
             collate_fn=collator,
             num_workers=n_workers,
             persistent_workers=train_util.dataloader_persistent_workers(
@@ -3356,6 +3399,11 @@ class NetworkTrainer:
         )
         accelerator.print(f"  num reg images / 正則化画像の数: {train_dataset_group.num_reg_images}")
         accelerator.print(f"  num batches per epoch / 1epochのバッチ数: {len(train_dataloader)}")
+        if routed_window_sampler is not None:
+            for _line in routed_group_steps.summary_lines(
+                routed_window_sampler.counts, self._routed_lokr_cfg, args.gradient_accumulation_steps
+            ):
+                accelerator.print(f"  {_line}")
         if step_rows:
             last_rows = rows_per_epoch - (len(train_dataloader) - 1) * step_rows
             accelerator.print(
@@ -3479,6 +3527,11 @@ class NetworkTrainer:
             "ss_adv_rff_seed": self.adv_rff_seed if self.adv_scale > 0.0 else None,
             "ss_adv_snr_weighting": bool(self.adv_snr_weighting) if self.adv_scale > 0.0 else None,
         }
+        if routed_window_sampler is not None:  # routed_group_steps: the keys exist only with the feature on
+            metadata.update(routed_group_steps.metadata(
+                routed_window_sampler.counts, self._routed_lokr_cfg, args.gradient_accumulation_steps,
+                routed_window_sampler.seed,
+            ))
 
         self.update_metadata(metadata, args)  # architecture specific metadata
 
@@ -3710,21 +3763,29 @@ class NetworkTrainer:
         resumed_step = initial_step
         epoch_to_start = 0
         if initial_step > 0:
-            if args.skip_until_initial_step:
+            from library.routed_group_steps import resume_start as routed_group_steps_resume_start
+
+            if args.skip_until_initial_step or routed_window_sampler is not None:
                 # if skip_until_initial_step is specified, load data and discard it to ensure the same data is used
+                # (routed_group_steps always does: the epoch's window plan must continue at the resumed window)
                 if not args.resume:
                     logger.info(
                         f"initial_step is specified but not resuming. lr scheduler will be started from the beginning / initial_stepが指定されていますがresumeしていないため、lr schedulerは最初から始まります"
                     )
-                update_steps_per_epoch = math.ceil(len(train_dataloader) / args.gradient_accumulation_steps)
-                epoch_to_start = resumed_step // update_steps_per_epoch
-                # Calculate exactly how many batches to skip in the starting epoch
-                initial_step = (resumed_step % update_steps_per_epoch) * args.gradient_accumulation_steps
+                epoch_to_start, initial_step = routed_group_steps_resume_start(
+                    resumed_step, len(train_dataloader), args.gradient_accumulation_steps, True
+                )
+                if routed_window_sampler is not None and not args.skip_until_initial_step:
+                    logger.info(
+                        "routed_group_steps: resuming at the exact window (skip_until_initial_step is implied)"
+                        " / routed_group_steps: 재개 시 정확한 묶음 위치까지 건너뜁니다(skip_until_initial_step 자동 적용)"
+                    )
                 logger.info(f"skipping {epoch_to_start} epochs and {initial_step} batches / {epoch_to_start}エポックと{initial_step}バッチをスキップします")
             else:
                 # if not, only epoch no is skipped for informative purpose
-                epoch_to_start = resumed_step // math.ceil(len(train_dataloader) / args.gradient_accumulation_steps)
-                initial_step = 0  # do not skip
+                epoch_to_start, initial_step = routed_group_steps_resume_start(
+                    resumed_step, len(train_dataloader), args.gradient_accumulation_steps, False
+                )  # initial_step = 0: do not skip
 
         global_step = resumed_step
 
@@ -4142,7 +4203,8 @@ class NetworkTrainer:
                             self._lycoris_fix_defer_clear = True  # keep the T-LoRA mask / TSM timestep / route until backward
                             if self._lycoris_fix_algo == "routed-lokr" and "route_expert_ids" in sub_batch:
                                 self._lycoris_fixes.set_route_experts(
-                                    accelerator.unwrap_model(network), sub_batch["route_expert_ids"]
+                                    accelerator.unwrap_model(network), sub_batch["route_expert_ids"],
+                                    expert_only=bool(sub_batch.get("routed_expert_only", False)),
                                 )
                         self.on_micro_step_start(args, accelerator, sub_batch, unet)
                         c_loss, c_pre_scaling_loss, c_loss_scaled = self.process_batch(

@@ -1489,6 +1489,24 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
         )
         anima_block_compile.apply_activation_memory_budget(float(args.anima_activation_memory_budget),
                                                            bool(args.gradient_checkpointing))
+        rcfg = getattr(self, "_routed_lokr_cfg", None)
+        rcounts = getattr(self, "_routed_group_counts", None)
+        if rcfg is not None and getattr(rcfg, "group_steps", False) and rcounts:
+            from library import routed_group_steps
+
+            # graphs per Block: 2 (Block 0's bf16 input vs the fp32 residual) x route variants x checkpointing regimes
+            # x bands (the --anima_block_compile_recompile_limit help)
+            variants = routed_group_steps.compile_variants(rcounts, rcfg)
+            graphs = 2 * variants * (3 if args.gradient_checkpointing else 1) * max(1, len(bands or ()))
+            limit = int(args.anima_block_compile_recompile_limit)
+            msg = (f"routed_group_steps: {variants} route variants x {max(1, len(bands or ()))} bands -> up to {graphs} graphs"
+                   f" per Block (recompile_limit {limit}) / 라우트 변형 {variants}개 x 밴드 {max(1, len(bands or ()))}개 ->"
+                   f" 블록당 최대 {graphs}개 그래프(recompile_limit {limit})")
+            if graphs > limit:
+                logger.warning(msg + "; past the limit dynamo runs the Blocks eager: raise"
+                               " --anima_block_compile_recompile_limit / 한도를 넘으면 블록이 eager 로 돕니다")
+            else:
+                logger.info(msg)
         accelerator.print(
             f"block compile: {len(anima.blocks)} Blocks compiled per call (backend {args.anima_block_compile_backend},"
             f" mode {args.anima_block_compile_mode or 'default'}, {args.anima_block_compile_dynamic} bands"
