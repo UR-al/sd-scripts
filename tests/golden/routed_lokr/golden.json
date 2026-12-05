@@ -1,0 +1,118 @@
+{
+ "about": "routed-lokr golden fixture (trainer formula). Load routed.safetensors on base.safetensors and compare the merged weight of every layer with expected.safetensors['<case>/<lora_name>'] (fp64).",
+ "formula": "V = W0 + dW_S + dW_e; m = m_S + delta_m_e; W' = V * m / (||V||_row + eps); W = W0 + s * (W' - W0); e = -1: no dW_e, no delta_m_e",
+ "eps": 1.1920928955078125e-07,
+ "suggested_tolerance": {
+  "rtol": 1e-05,
+  "atol": 1e-06,
+  "note": "fp32 loaders; the trainer computed in fp64"
+ },
+ "triggers": [
+  "@a",
+  "@b",
+  "@c"
+ ],
+ "layers": {
+  "lora_unet_blocks_0_q": {
+   "base_key": "blocks.0.q.weight",
+   "shape": [
+    32,
+    32
+   ]
+  },
+  "lora_unet_blocks_0_mlp1": {
+   "base_key": "blocks.0.mlp1.weight",
+   "shape": [
+    64,
+    32
+   ]
+  },
+  "lora_unet_blocks_0_mlp2": {
+   "base_key": "blocks.0.mlp2.weight",
+   "shape": [
+    32,
+    64
+   ]
+  },
+  "lora_unet_blocks_0_ada": {
+   "base_key": "blocks.0.ada.weight",
+   "shape": [
+    64,
+    16
+   ]
+  },
+  "lora_unet_blocks_1_q": {
+   "base_key": "blocks.1.q.weight",
+   "shape": [
+    32,
+    32
+   ]
+  },
+  "lora_unet_blocks_1_mlp1": {
+   "base_key": "blocks.1.mlp1.weight",
+   "shape": [
+    64,
+    32
+   ]
+  },
+  "lora_unet_blocks_1_mlp2": {
+   "base_key": "blocks.1.mlp2.weight",
+   "shape": [
+    32,
+    64
+   ]
+  },
+  "lora_unet_blocks_1_ada": {
+   "base_key": "blocks.1.ada.weight",
+   "shape": [
+    64,
+    16
+   ]
+  }
+ },
+ "cases": [
+  {
+   "id": "expert0_s1",
+   "expert": 0,
+   "strength": 1.0,
+   "loader_call": "trigger '@a' (weight 1.0), shared strength 1, strength 1"
+  },
+  {
+   "id": "expert1_s1",
+   "expert": 1,
+   "strength": 1.0,
+   "loader_call": "trigger '@b' (weight 1.0), shared strength 1, strength 1"
+  },
+  {
+   "id": "expert2_s1",
+   "expert": 2,
+   "strength": 1.0,
+   "loader_call": "trigger '@c' (the appended expert, weight 1.0), shared strength 1, strength 1"
+  },
+  {
+   "id": "shared_only_s1",
+   "expert": -1,
+   "strength": 1.0,
+   "loader_call": "no trigger / shared only: shared strength 1, no expert, strength 1"
+  },
+  {
+   "id": "expert0_s0.5",
+   "expert": 0,
+   "strength": 0.5,
+   "loader_call": "trigger '@a' (weight 1.0), shared strength 1, strength 0.5"
+  },
+  {
+   "id": "expert2_s-0.5",
+   "expert": 2,
+   "strength": -0.5,
+   "loader_call": "trigger '@c' (weight 1.0), shared strength 1, strength -0.5"
+  },
+  {
+   "id": "expert1_s0",
+   "expert": 1,
+   "strength": 0.0,
+   "loader_call": "strength 0: W = W0 exactly"
+  }
+ ],
+ "made_by": "tools/make_routed_golden.py"
+}

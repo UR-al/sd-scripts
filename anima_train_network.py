@@ -1581,6 +1581,12 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
                     expert_id, stripped_p = routed_lokr.parse_caption_trigger(
                         raw_p, rcfg, path="sample_prompts", allow_unmatched=True
                     )
+                    if rcfg.is_frozen_expert(expert_id):
+                        # routed_parent: check_routed_lokr_args refuses these at start; a prompt that still gets here
+                        # renders the frozen shared branch only instead of stopping the run
+                        logger.warning(f"routed-lokr append: sample prompt uses parent trigger"
+                                       f" {rcfg.triggers[expert_id]!r} (not loaded); rendering the shared branch only")
+                        expert_id = -1
                     self._lycoris_fixes.set_route_experts(net_unwrapped, [expert_id])
                     if rcfg.strip_trigger and stripped_p != raw_p:
                         saved_prompts[id(prompt_dict)] = raw_p

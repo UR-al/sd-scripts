@@ -99,9 +99,13 @@ def split_dora_param_groups(network, trainable_params, lr_descriptions: Optional
         trainable_params = [{"params": list(trainable_params)}]  # plain tensor list: one group at the optimizer's lr
     groups: List[Dict[str, Any]] = [dict(g) for g in trainable_params]
     descriptions = list(lr_descriptions) if lr_descriptions is not None else [_description(g, i) for i, g in enumerate(groups)]
-    routed = getattr(network, "_lycoris_algo_fixes_cfg", {}).get("algo") == "routed-lokr"
-    # Capture the original shared rate before applying the DoRA override to any group.
+    fixes_cfg = getattr(network, "_lycoris_algo_fixes_cfg", {})
+    routed = fixes_cfg.get("algo") == "routed-lokr"
+    # Capture the original shared rate before applying the DoRA override to any group. With routed_parent the shared
+    # magnitudes are frozen (no unet_shared_dora group): the rate the shared branch would have had keeps the ratio.
     routed_shared_lr = next((float(g["lr"]) for g in groups if g.get("name") == "unet_shared_dora"), None) if routed else None
+    if routed and routed_shared_lr is None and fixes_cfg.get("routed_shared_lr") is not None:
+        routed_shared_lr = float(fixes_cfg["routed_shared_lr"])
 
     out_groups, out_desc, moved = [], [], 0
     for index, group in enumerate(groups):

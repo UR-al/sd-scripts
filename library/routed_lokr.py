@@ -139,10 +139,18 @@ class RoutedLokrConfig:
     shared_lr: Optional[float] = None
     expert_lr: Optional[float] = None
     expert_lr_ratio: float = 0.5
+    # append mode (routed_parent=<routed-lokr file>, library/routed_lokr_append.py): experts 0..frozen_experts-1 are the
+    # parent's (not built in memory, copied byte-exact at save), the shared branch and DoRA magnitudes are the parent's
+    # and frozen; only the new experts frozen_experts..K-1 train.
+    parent_path: str = ""
+    frozen_experts: int = 0
 
     @property
     def num_experts(self) -> int:
         return len(self.triggers)
+
+    def is_frozen_expert(self, expert_id: int) -> bool:
+        return 0 <= int(expert_id) < int(self.frozen_experts)
 
 
 _UNSUPPORTED_TRUE = (
@@ -171,19 +179,35 @@ def parse_config(kw: dict) -> RoutedLokrConfig:
             raise _err(f"{key} > 0 is not supported (routed-lokr uses deterministic routing without dropout)",
                        f"{key} > 0 은 지원하지 않습니다(routed-lokr 는 드롭아웃을 쓰지 않습니다)")
 
+    parent_path = str(kw.get("routed_parent", "") or "").strip().strip("'\"")
+    if parent_path.lower() == "none":
+        parent_path = ""
+
     triggers = _csv_tuple(kw.get("routed_triggers", kw.get("triggers")), "routed_triggers")
-    if triggers is None:
-        triggers = DEFAULT_TRIGGERS
-    if len(triggers) < 2:
-        raise _err(f"routed_triggers={list(triggers)}: need at least 2 triggers",
-                   f"routed_triggers={list(triggers)}: 트리거가 최소 2개 이상 필요합니다")
+    if parent_path:
+        # append mode: routed_triggers lists only the NEW triggers; the parent's come first (merged below)
+        if not triggers:
+            raise _err("routed_parent needs the new triggers in routed_triggers (the parent's are read from the file)",
+                       "routed_parent 를 쓰면 routed_triggers 에 새 트리거만 적어야 합니다(부모 트리거는 파일에서 읽음)")
+    else:
+        if triggers is None:
+            triggers = DEFAULT_TRIGGERS
+        if len(triggers) < 2:
+            raise _err(f"routed_triggers={list(triggers)}: need at least 2 triggers",
+                       f"routed_triggers={list(triggers)}: 트리거가 최소 2개 이상 필요합니다")
     if len(set(triggers)) != len(triggers):
         raise _err(f"routed_triggers={list(triggers)}: duplicate triggers are not allowed",
                    f"routed_triggers={list(triggers)}: 중복된 트리거가 있습니다")
 
     labels = _csv_tuple(kw.get("routed_labels", kw.get("labels")), "routed_labels")
-    if labels is None:
+    if labels is None and parent_path:
+        labels_given = False
+        labels = tuple(f"expert_{i}" for i in range(len(triggers)))  # renumbered after the parent's below
+    elif labels is None:
+        labels_given = False
         labels = DEFAULT_LABELS if len(triggers) == len(DEFAULT_LABELS) else tuple(f"expert_{i}" for i in range(len(triggers)))
+    else:
+        labels_given = True
     if len(labels) != len(triggers):
         raise _err(f"routed_labels has {len(labels)} entries, expected {len(triggers)} (matching triggers)",
                    f"routed_labels 개수({len(labels)})가 트리거 개수({len(triggers)})와 다릅니다")
@@ -251,7 +275,7 @@ def parse_config(kw: dict) -> RoutedLokrConfig:
     if expert_lr_ratio <= 0:
         raise _err(f"expert_lr_ratio={expert_lr_ratio}: must be > 0", f"expert_lr_ratio={expert_lr_ratio}: 0보다 커야 합니다")
 
-    return RoutedLokrConfig(
+    values: Dict[str, Any] = dict(
         triggers=triggers,
         labels=labels,
         axis=axis,
@@ -277,6 +301,14 @@ def parse_config(kw: dict) -> RoutedLokrConfig:
         expert_lr=expert_lr,
         expert_lr_ratio=float(expert_lr_ratio),
     )
+    if parent_path:
+        from library import routed_lokr_append
+
+        values = routed_lokr_append.merge_parent_config(kw, values, parent_path, labels_given=labels_given)
+        if values["artist"] and values["artist"] in values["triggers"]:
+            raise _err(f"routed_artist={values['artist']!r} cannot also be one of routed_triggers",
+                       f"공통 작가 토큰({values['artist']!r})은 라우팅 트리거와 겹칠 수 없습니다")
+    return RoutedLokrConfig(**values)
 
 
 ACTIVE_CONFIG: Optional[RoutedLokrConfig] = None
@@ -426,6 +458,16 @@ def resolve_dataset_route_triggers(dataset_group: Any, cfg: RoutedLokrConfig) ->
                 if len(errors) < 20:
                     errors.append(str(exc))
                 continue
+            if cfg.is_frozen_expert(expert_id):
+                # append mode: the parent's experts are frozen and not even built, so these images would train nothing
+                if len(errors) < 20:
+                    errors.append(str(_err(
+                        f"{file_label}: trigger {cfg.triggers[expert_id]!r} belongs to the frozen parent file"
+                        f" (this run trains only {list(cfg.triggers[cfg.frozen_experts:])}); move the image out of the dataset",
+                        f"{file_label}: 트리거 {cfg.triggers[expert_id]!r} 는 얼린 부모 파일의 작가입니다"
+                        f"(이번 학습은 {list(cfg.triggers[cfg.frozen_experts:])} 만). 이 그림을 데이터셋에서 빼세요",
+                    )))
+                continue
 
             info.route_expert_id = expert_id
             if cfg.strip_trigger and stripped != info.caption:
@@ -569,6 +611,33 @@ class LoraExpert(nn.Module):
         return d * self.scale if self.scale != 1.0 else d
 
 
+class ParentExpertStub(nn.Module):
+    """Placeholder for a parent expert in append mode (routed_parent): no parameters or buffers, so the parent's experts
+    take no memory and never reach the optimizer; their tensors are copied from the parent file at save."""
+
+    def __init__(self, expert_id: int, lora_name: str = ""):
+        super().__init__()
+        self.expert_id = int(expert_id)
+        self.lora_name = lora_name
+
+    def delta_weight(self) -> torch.Tensor:
+        raise RuntimeError(
+            f"{self.lora_name}: expert {self.expert_id} belongs to the frozen parent file (routed_parent) and is not loaded"
+            f" in this append run; route only the new experts"
+            f" / {self.lora_name}: 전문가 {self.expert_id} 는 얼린 부모 파일 것이라 이번 추가 학습에서는 불러오지 않습니다."
+            f" 새 전문가로만 라우팅하세요"
+        )
+
+
+def is_parent_stub(branch: nn.Module) -> bool:
+    return isinstance(branch, ParentExpertStub)
+
+
+def first_trained_expert(module) -> int:
+    """Index of the first expert built in memory (0 normally, frozen_experts in append mode)."""
+    return int(getattr(module.cfg, "frozen_experts", 0) or 0)
+
+
 def _bilingual_not_implemented(what: str) -> NotImplementedError:
     return NotImplementedError(
         f"routed-lokr: {what} has no single static weight (the weight depends on the routed expert;"
@@ -677,6 +746,9 @@ def _define_module():
             # 2) K routed expert branches (only active expert enters forward/backward graph)
             self.experts = nn.ModuleList()
             for e in range(self.num_experts):
+                if cfg.is_frozen_expert(e):
+                    self.experts.append(ParentExpertStub(e, f"{lora_name}.experts.{e}"))
+                    continue
                 if cfg.expert_algo == "lokr":
                     branch: nn.Module = LokrExpert(
                         out_dim,
@@ -937,6 +1009,7 @@ def metadata_json(module, base_sha256: str = "") -> str:
         "dim": int(cfg.shared_dim),
         "alpha": float(module.shared.alpha.detach().float()),
     }
+    first = module.experts[first_trained_expert(module)]  # append mode: experts before it are parent placeholders
     if cfg.expert_algo == "lokr":
         expert_meta: Dict[str, Any] = {
             "algo": "lokr",
@@ -944,13 +1017,13 @@ def metadata_json(module, base_sha256: str = "") -> str:
             "full_matrix": bool(cfg.expert_full_matrix),
             "decompose_both": bool(cfg.expert_decompose_both),
             "dim": int(cfg.expert_dim),
-            "alpha": float(module.experts[0].alpha.detach().float()),
+            "alpha": float(first.alpha.detach().float()),
         }
     else:
         expert_meta = {
             "algo": "lora",
             "dim": int(cfg.expert_dim),
-            "alpha": float(module.experts[0].alpha.detach().float()),
+            "alpha": float(first.alpha.detach().float()),
         }
     dora_mode = cfg.dora_mode if cfg.dora else "none"
     return json.dumps(
@@ -978,7 +1051,10 @@ def size_summary(modules: Sequence[nn.Module]) -> dict:
     if not modules:
         return {}
     shared_params = sum(p.numel() for m in modules for p in m.shared.parameters())
-    one_expert = sum(p.numel() for m in modules for p in m.experts[0].parameters()) if modules[0].experts else 0
+    first = first_trained_expert(modules[0])  # append mode: parent experts are placeholders without parameters
+    one_expert = (
+        sum(p.numel() for m in modules for p in m.experts[first].parameters()) if len(modules[0].experts) > first else 0
+    )
     all_experts = sum(p.numel() for m in modules for ex in m.experts for p in ex.parameters())
     dora_params = sum(
         (m.dora_scale.numel() if m.dora_scale is not None else 0)

@@ -1439,6 +1439,9 @@ class NetworkTrainer:
                 reapplied += 1
         if reapplied:
             logger.info(f"TSM: re-applied the stage on {reapplied} modules after requires_grad_(True)")
+        refrozen = self._lycoris_fixes.refreeze_routed_parent(network)  # routed_parent: shared / m_S stay frozen
+        if refrozen:
+            logger.info(f"routed-lokr append: re-froze {refrozen} parent tensors after requires_grad_(True)")
 
     def _lycoris_fix_set_timestep(self, timesteps) -> None:
         self._lycoris_fixes.set_timestep(self.network, timesteps)
@@ -1453,6 +1456,11 @@ class NetworkTrainer:
         self.clear_tlora_mask_if_needed()
         if self._lycoris_fix_algo == "routed-lokr":
             self._lycoris_fixes.clear_route_experts(network)
+            if not getattr(self, "_routed_parent_checked", False):
+                # routed_parent: frozen parent tensors unchanged and gradient-free after the first backward
+                # (after --resume / --network_weights too, before any optimizer step)
+                self._routed_parent_checked = True
+                self._lycoris_fixes.check_routed_parent_after_backward(network, logger)
         if self._lycoris_fix_tsm_checked:
             return
         self._lycoris_fix_tsm_checked = True
@@ -3647,6 +3655,11 @@ class NetworkTrainer:
                 metadata["ss_new_sd_model_hash"] = train_util.calculate_sha256(sd_model_name)
                 sd_model_name = os.path.basename(sd_model_name)
             metadata["ss_sd_model_name"] = sd_model_name
+        if self._lycoris_fix_on and self._lycoris_fix_algo == "routed-lokr":
+            # routed_parent: a parent trained on another base stops here, not at the first save after an epoch
+            self._lycoris_fixes.check_routed_parent_base(
+                accelerator.unwrap_model(network), metadata.get("ss_new_sd_model_hash", ""), logger
+            )
 
         if args.vae is not None:
             vae_name = args.vae

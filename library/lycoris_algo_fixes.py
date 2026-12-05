@@ -4086,6 +4086,7 @@ def after_network_created(network, args, logger=logger) -> None:
                 if hasattr(lora, "tsm_stage") and hasattr(lora, "set_stage"):
                     lora.set_stage(lora.tsm_stage)  # kohya.py:1475/:1650 unfroze the stage-2 experts
             _freeze_unused_ralora_dense(loras_)
+            refreeze_routed_parent(network)  # routed_parent: kohya.py:1475/:1650 unfroze the parent's shared/m_S
         return result
 
     network.save_weights = save_weights
@@ -4114,7 +4115,7 @@ def after_network_created(network, args, logger=logger) -> None:
             rl_mods = _routed_lokr_modules(network)
             if rl_mods:
                 kept_groups, kept_descs = _split_routed_optimizer_groups(
-                    rl_mods, kept_groups, kept_descs if aligned else None, a, k
+                    rl_mods, kept_groups, kept_descs if aligned else None, a, k, record=_network_cfg(network)
                 )
                 aligned = kept_descs is not None and len(kept_descs) == len(kept_groups)
             if not isinstance(res, tuple):
@@ -4177,9 +4178,12 @@ def _split_routed_optimizer_groups(
     descs: Optional[List[str]],
     call_args: tuple,
     call_kwargs: dict,
+    record: Optional[dict] = None,
 ) -> Tuple[List[dict], Optional[List[str]]]:
     """Partition RoutedLokrModule parameters into `unet_shared` (+ `unet_shared_dora`) and `unet_expert_0..{K-1}`
-    (+ `unet_expert_*_dora`) with `shared_lr` / `expert_lr` and `weight_decay=0.0` on DoRA magnitudes."""
+    (+ `unet_expert_*_dora`) with `shared_lr` / `expert_lr` and `weight_decay=0.0` on DoRA magnitudes. Frozen tensors
+    (routed_parent: shared, m_S, parent DoRA rows) are left out; `record["routed_shared_lr"]` keeps the shared rate so
+    --learning_rate_DoRA can scale the expert magnitudes when the shared DoRA group does not exist."""
     rcfg = rl_mods[0].cfg
     routed_param_ids = {id(p) for m in rl_mods for p in m.parameters()}
 
@@ -4213,6 +4217,8 @@ def _split_routed_optimizer_groups(
     )
     shared_lr_val = float(rcfg.shared_lr) if rcfg.shared_lr is not None else base_lr_val
     expert_lr_val = float(rcfg.expert_lr) if rcfg.expert_lr is not None else (shared_lr_val * float(rcfg.expert_lr_ratio))
+    if record is not None:
+        record["routed_shared_lr"] = shared_lr_val
 
     out_groups: List[dict] = list(other_groups)
     out_descs: List[str] = list(other_descs)
@@ -4249,9 +4255,13 @@ def _split_routed_optimizer_groups(
         _add_group(ex_params, expert_lr_val, f"unet_expert_{e}", is_dora=False)
         _add_group(ex_dora, expert_lr_val, f"unet_expert_{e}_dora", is_dora=True)
 
+    frozen_note = ""
+    if int(getattr(rcfg, "frozen_experts", 0) or 0):
+        frozen_note = (f"; routed_parent: shared branch, m_S and experts 0..{rcfg.frozen_experts - 1} frozen,"
+                       f" training experts {rcfg.frozen_experts}..{rcfg.num_experts - 1}")
     logger.info(
         f"routed-lokr optimizer groups: {len(out_groups)} groups"
-        f" (shared lr={shared_lr_val:g}, expert lr={expert_lr_val:g}, DoRA wd=0.0)"
+        f" (shared lr={shared_lr_val:g}, expert lr={expert_lr_val:g}, DoRA wd=0.0){frozen_note}"
     )
     return out_groups, (out_descs if descs is not None else None)
 
@@ -4289,6 +4299,35 @@ def _after_routed_lokr_created(network, args, cfg: dict, logger=logger) -> None:
         f" ~{summ['file_fp16_gib']:.2f} GiB fp16 file); compiled rebuild"
         f" {'on' if routed_lokr._ROUTED_REBUILD.enabled else 'off'}"
     )
+    if c.parent_path:
+        from library import routed_lokr_append
+
+        routed_lokr_append.attach(network, mods, logger, all_loras=_all_loras(network))
+
+
+def check_routed_parent_base(network, base_sha256: str, logger=logger) -> None:
+    """routed_parent: refuse a run whose base model differs from the parent's (start-up, before the first step)."""
+    if network is None or network.__dict__.get("_routed_parent") is None:
+        return
+    network.__dict__["_routed_parent"].check_base(str(base_sha256 or ""), at_start=True, log=logger)
+
+
+def refreeze_routed_parent(network) -> int:
+    """routed_parent: requires_grad False again on the frozen parent tensors (shared, m_S, parent DoRA rows)."""
+    if network is None or network.__dict__.get("_routed_parent") is None:
+        return 0
+    from library import routed_lokr_append
+
+    return routed_lokr_append.refreeze(_routed_lokr_modules(network))
+
+
+def check_routed_parent_after_backward(network, logger=logger) -> None:
+    """routed_parent: after the first backward the frozen tensors equal the parent's and have no gradient."""
+    if network is None or network.__dict__.get("_routed_parent") is None:
+        return
+    from library import routed_lokr_append
+
+    routed_lokr_append.check_after_first_backward(network, _routed_lokr_modules(network), logger)
 
 
 def _tsm_lokr_modules(network) -> List[nn.Module]:
@@ -4607,14 +4646,40 @@ def _save_weights_for_forge(network, orig_save, file, dtype, metadata, log) -> A
         md[tsm_lokr.METADATA_EXPERT_KEY] = "lokr"
         md[tsm_lokr.METADATA_CONFIG_KEY] = tsm_lokr.metadata_json(tl[0], _tsm_timestep_dtype(network))
     rl = _routed_lokr_modules(network)
+    parent = network.__dict__.get("_routed_parent") if rl else None
     if rl:
         from library import routed_lokr
 
         base_sha = str(md.get("ss_new_sd_model_hash") or md.get("ss_sd_model_hash") or "")
         md[routed_lokr.METADATA_CONFIG_KEY] = routed_lokr.metadata_json(rl[0], base_sha256=base_sha)
+        if parent is not None:
+            from library import routed_lokr_append
+
+            if os.path.normcase(os.path.realpath(file)) == os.path.normcase(os.path.realpath(parent.path)):
+                raise ValueError(f"routed_parent: refusing to overwrite the parent file {parent.path}"
+                                 f" / 부모 파일 {parent.path} 을 덮어쓰지 않습니다(출력 이름을 바꾸세요)")
+            parent.check_base(base_sha or parent.run_base_sha256)
+            md[routed_lokr_append.PARENT_METADATA_KEY] = parent.lineage_json()
     mixed = dtype in (torch.float16, torch.bfloat16) and any(
         k.endswith((".dora_scale", ".expert_dora_delta")) for k in converted
     )
+    if parent is not None:
+        if os.path.splitext(file)[1] != ".safetensors":
+            raise ValueError("routed_parent: save as .safetensors (save_model_as=safetensors)"
+                             " / routed_parent 는 .safetensors 로만 저장할 수 있습니다")
+
+        # routed_parent: parent tensors byte-exact (never re-cast to the save precision), new experts cast as usual
+        def _cast(key, value, _dtype=dtype):
+            value = value.detach().cpu()
+            target = lora_tensor_dtype(key, _dtype) if _dtype is not None else None
+            if target is not None and value.is_floating_point():
+                return value.to(target, copy=True).contiguous()
+            return value.clone().contiguous()
+
+        converted = parent.merge_for_save(rl, converted, _cast)
+        if mixed:
+            md["ss_dora_scale_dtype"] = "float32"
+        mixed, dtype = False, None
     if mixed:
         # Supply the final tensors to LyCORIS so its hash and serializer see the same mixed-precision state.
         for key, value in converted.items():
@@ -4635,6 +4700,8 @@ def _save_weights_for_forge(network, orig_save, file, dtype, metadata, log) -> A
             writer = copy.copy(network)
             writer.state_dict = lambda: converted
             result = orig_save(writer, staged, dtype, md)
+        if parent is not None:
+            parent.verify_saved(staged, converted)  # re-read before it replaces the target
         os.replace(staged, file)
         return result
 
@@ -5048,6 +5115,51 @@ def check_routed_lokr_args(args) -> None:
     if getattr(args, "network_train_text_encoder_only", False):
         refuse("text-encoder-only training is not supported",
                "텍스트 인코더 단독 학습은 지원하지 않습니다")
+    if int(getattr(cfg, "frozen_experts", 0) or 0):
+        # routed_parent: the parent experts are not loaded, so a sample prompt with their trigger cannot be rendered;
+        # refuse before the model loads instead of at the first sample
+        if getattr(args, "save_model_as", "safetensors") not in (None, "safetensors"):
+            refuse("routed_parent saves .safetensors only (save_model_as=safetensors)",
+                   "routed_parent 는 .safetensors 로만 저장합니다(save_model_as=safetensors)")
+        if getattr(args, "full_bf16", False):
+            refuse("--full_bf16 rounds the frozen parent shared branch to bf16 (it must stay exactly the parent's)",
+                   "--full_bf16 은 얼린 부모 공통을 bf16 으로 반올림합니다(부모 값 그대로여야 함)")
+        if getattr(args, "full_fp16", False):
+            from safetensors import safe_open
+
+            with safe_open(cfg.parent_path, framework="pt", device="cpu") as f:
+                not_f16 = [k for k in f.keys() if ".shared." in k and f.get_slice(k).get_dtype() != "F16"]
+            if not_f16:
+                refuse(f"--full_fp16 would round the parent's shared branch, saved in another precision ({not_f16[0]})",
+                       f"--full_fp16 이 fp16 이 아닌 부모 공통({not_f16[0]})을 반올림합니다")
+        out_dir = getattr(args, "output_dir", None)
+        if out_dir:
+            import re
+
+            from library import train_util as tu
+
+            same_dir = os.path.normcase(os.path.realpath(os.path.dirname(cfg.parent_path))) == \
+                os.path.normcase(os.path.realpath(out_dir))
+            name = os.path.basename(cfg.parent_path)
+            stems = {getattr(args, "output_name", None) or tu.DEFAULT_LAST_OUTPUT_NAME,
+                     getattr(args, "output_name", None) or tu.DEFAULT_EPOCH_NAME,
+                     getattr(args, "output_name", None) or tu.DEFAULT_STEP_NAME}
+            pattern = r"^(?:%s)(?:-\d{6}|-step\d{8})?\.safetensors$" % "|".join(re.escape(s) for s in stems)
+            if same_dir and re.match(pattern, name, flags=re.IGNORECASE):
+                refuse(f"routed_parent {cfg.parent_path} has a name this run saves or removes in {out_dir};"
+                       " use another output_name or output_dir",
+                       f"부모 파일 {cfg.parent_path} 이 이번 학습이 저장·삭제하는 이름과 같습니다."
+                       " output_name 이나 output_dir 을 바꾸세요")
+        prompts_file = getattr(args, "sample_prompts", None)
+        if prompts_file and os.path.isfile(prompts_file):
+            from library import routed_lokr_append, train_util
+
+            bad = routed_lokr_append.frozen_sample_prompts(train_util.load_prompts(prompts_file), cfg, prompts_file)
+            if bad:
+                refuse(f"sample prompts in {prompts_file} use parent triggers (their experts are frozen and not loaded"
+                       f" in an append run): {bad[:5]}; use only {list(cfg.triggers[cfg.frozen_experts:])} or no trigger",
+                       f"{prompts_file} 의 샘플 프롬프트가 부모 트리거를 씁니다(추가 학습에서는 부모 전문가를 불러오지"
+                       f" 않음): {bad[:5]}. 새 트리거나 트리거 없는 프롬프트만 쓰세요")
 
 
 def _is_torch_adam(optimizer) -> bool:
