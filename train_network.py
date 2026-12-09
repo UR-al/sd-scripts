@@ -2437,7 +2437,7 @@ class NetworkTrainer:
                         {r: len(v) for r, v in routed_group_steps.rows_by_route(
                             routed_group_steps.index_routes(train_dataset_group)).items()},
                         args.gradient_accumulation_steps, self._routed_lokr_cfg.expert_ratio,
-                        self._routed_lokr_cfg.trainable_experts,
+                        self._routed_lokr_cfg.trainable_experts, getattr(self._routed_lokr_cfg, "expert_cap", None),
                     )
                     self._routed_group_counts = _rgs_counts
                     for _line in routed_group_steps.summary_lines(

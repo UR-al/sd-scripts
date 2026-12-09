@@ -19,6 +19,14 @@
 # (Schedule-Free k / weight_sum / lr_max). On a boost step the LR scheduler still advances (it counts optimizer steps)
 # and max_grad_norm clips the expert gradient alone.
 #
+# routed_expert_cap (needs routed_group_steps): one whole number C_e per trainable expert (0 = no cap). An expert whose
+# base pass has more than C_e windows gets exactly C_e base windows per epoch, drawn from a rotating subset of its rows:
+# a stream of shuffled passes over the expert's rows (row id = dataset number + image key, so a repeated image counts
+# once per repeat; at a new pass the copies already in the open epoch go last), epoch k (1-based) takes the stream's
+# k-th slice of C_e x G rows. Every row is used once per pass and a pass spans rows / (C_e x G) epochs, so the coverage
+# stays even across epochs. The stream depends on (seed, route, row ids, C_e x G) only, not on the bucket layout.
+# routed_expert_ratio then sees the capped base (T_e from min(base_e, C_e)). Uncapped experts plan exactly as before.
+#
 # The DataLoader yields (index, route, expert_only, image key) tuples to train_util.DatasetGroup.__getitem__, which
 # checks the example's route and row against the planned ones and sets example["routed_expert_only"]; the trainer passes
 # it on to lycoris_algo_fixes.set_route_experts. len(sampler) = windows * G, so every count derived from
@@ -56,6 +64,7 @@ class RouteCount:
     base: int  # ceil(rows / G): the base pass (every row once)
     top_up: int  # rows repeated to fill the route's last base window
     boost: int  # routed_expert_ratio: expert-only windows
+    capped_from: int = 0  # routed_expert_cap: the uncapped base windows when the cap applies (0 = not capped)
 
     @property
     def windows(self) -> int:
@@ -82,18 +91,38 @@ def round_half_up(x: Any) -> int:
     return int(math.floor(_fraction(x) + Fraction(1, 2)))
 
 
+def cap_by_route(cap: Optional[Sequence[int]], trainable: Sequence[int]) -> Dict[int, int]:
+    """routed_expert_cap as {expert: C} for the capped experts (`cap[i]` belongs to expert `trainable[i]`, 0 = none)."""
+    if cap is None:
+        return {}
+    trainable = [int(e) for e in trainable]
+    if len(cap) != len(trainable):
+        raise _err(f"routed_expert_cap has {len(cap)} values for {len(trainable)} trainable experts",
+                   f"routed_expert_cap 값 {len(cap)}개, 학습하는 전문가 {len(trainable)}개")
+    if any(int(c) < 0 for c in cap):
+        raise _err(f"routed_expert_cap={list(cap)}: every value must be >= 0", f"routed_expert_cap={list(cap)}: 0 이상이어야 합니다")
+    return {e: int(c) for e, c in zip(trainable, cap) if int(c) > 0}
+
+
 def window_counts(
     rows_per_route: Mapping[int, int],
     group: int,
     ratio: Optional[Sequence[float]] = None,
     trainable: Sequence[int] = (),
+    cap: Optional[Sequence[int]] = None,
 ) -> Dict[int, RouteCount]:
-    """Per route (sorted): rows, base windows, top-up rows and boost windows. `ratio[i]` weighs expert `trainable[i]`."""
+    """Per route (sorted): rows, base windows, top-up rows and boost windows. `ratio[i]` weighs expert `trainable[i]`,
+    `cap[i]` (routed_expert_cap, 0 = none) caps its base windows."""
     G = int(group)
     if G < 1:
         raise _err(f"gradient_accumulation_steps must be >= 1, got {G}", f"gradient_accumulation_steps 는 1 이상이어야 합니다({G})")
     rows = {int(r): int(n) for r, n in rows_per_route.items() if int(n) > 0}
     base = {r: -(-n // G) for r, n in rows.items()}
+    capped_from: Dict[int, int] = {}
+    for e, c in cap_by_route(cap, trainable).items():
+        if base.get(e, 0) > c:
+            capped_from[e] = base[e]
+            base[e] = c
     boost: Dict[int, int] = {}
     if ratio is not None:
         trainable = [int(e) for e in trainable]
@@ -111,7 +140,8 @@ def window_counts(
         for e, w in zip(trainable, weights):
             boost[e] = max(0, round_half_up(unit * w) - base[e])
     return {
-        r: RouteCount(route=r, rows=rows[r], base=base[r], top_up=base[r] * G - rows[r], boost=boost.get(r, 0))
+        r: RouteCount(route=r, rows=rows[r], base=base[r], top_up=0 if r in capped_from else base[r] * G - rows[r],
+                      boost=boost.get(r, 0), capped_from=capped_from.get(r, 0))
         for r in sorted(rows)
     }
 
@@ -136,6 +166,44 @@ def _fill(rng: random.Random, need: int, avoid: Sequence[int], pool: Sequence[in
     return out
 
 
+def cap_slice(ids: Sequence[Any], need: int, seed: int, route: int, epoch: int) -> List[Any]:
+    """routed_expert_cap: the row ids a capped route trains on in `epoch` - slice k = max(epoch - 1, 0) (epochs count
+    from 1) of `need` ids from a stream of shuffled passes over `ids` (every id once per pass, a repeated id once per
+    repeat; at a new pass as many copies of an id as the open slice holds go last, so a slice holds an id at most as
+    often as its repeats).
+    Depends on (sorted ids, need, seed, route) and the slice number only."""
+    need = int(need)
+    ordered = sorted(ids)
+    if not 0 < need < len(ordered):
+        raise _err(f"route {route}: a capped slice of {need} rows needs more than {need} rows, got {len(ordered)}",
+                   f"라우트 {route}: 상한 {need}장을 쓰려면 그보다 많은 행이 있어야 합니다({len(ordered)}장)")
+    k = max(int(epoch) - 1, 0)
+    end = (k + 1) * need
+    stream: List[Any] = []
+    p = 0
+    while len(stream) < end:
+        cur = list(ordered)
+        random.Random(f"routed_group_steps_cap:{int(seed)}:{int(route)}:{p}").shuffle(cur)
+        # as many copies of each id as the open slice already holds go last (copy by copy: an id repeated m times
+        # keeps m - t copies in front when t are in the open slice), so the slice reaches them only past n - t rows
+        left: Dict[Any, int] = {}
+        for x in stream[len(stream) // need * need:]:
+            left[x] = left.get(x, 0) + 1
+        if left:
+            front: List[Any] = []
+            back: List[Any] = []
+            for x in cur:
+                if left.get(x, 0) > 0:
+                    left[x] -= 1
+                    back.append(x)
+                else:
+                    front.append(x)
+            cur = front + back
+        stream.extend(cur)
+        p += 1
+    return stream[k * need:end]
+
+
 def plan_epoch(
     rows_by_route: Mapping[int, Sequence[int]],
     group: int,
@@ -143,22 +211,41 @@ def plan_epoch(
     epoch: int,
     ratio: Optional[Sequence[float]] = None,
     trainable: Sequence[int] = (),
+    cap: Optional[Sequence[int]] = None,
+    row_ids: Optional[Any] = None,
 ) -> List[Window]:
-    """The epoch's optimizer-step windows, in training order. Deterministic in (rows_by_route, group, seed, epoch, ratio)."""
+    """The epoch's optimizer-step windows, in training order. Deterministic in (rows_by_route, group, seed, epoch, ratio,
+    cap, row_ids). `row_ids[i]` (routed_expert_cap) names the row behind index i across epochs - rows with the same id
+    are interchangeable; default: the index itself."""
     G = int(group)
     routes = {int(r): sorted(int(i) for i in rows) for r, rows in rows_by_route.items() if len(rows)}
-    counts = window_counts({r: len(v) for r, v in routes.items()}, G, ratio, trainable)
+    counts = window_counts({r: len(v) for r, v in routes.items()}, G, ratio, trainable, cap)
     rng = random.Random(f"routed_group_steps:{int(seed)}:{int(epoch)}")
     windows: List[Window] = []
     for r in sorted(routes):
         rows = list(routes[r])
         rng.shuffle(rows)
-        for start in range(0, len(rows), G):
-            w = rows[start:start + G]
-            if len(w) < G:
-                # top up from the route's rows outside this window first (no repeats while possible)
-                w = w + _fill(rng, G - len(w), w, rows[:start], rows)
-            windows.append(Window(r, False, tuple(w)))
+        if counts[r].capped_from:
+            need = counts[r].base * G
+            pool: Dict[Any, List[int]] = {}
+            for i in sorted(rows):
+                pool.setdefault(i if row_ids is None else row_ids[i], []).append(i)
+            chosen: List[int] = []
+            for rid in cap_slice(list(k for k, v in pool.items() for _ in v), need, seed, r, epoch):
+                if not pool.get(rid):
+                    raise RuntimeError(f"routed_group_steps: route {r}: capped slice wants row {rid!r} more often than"
+                                       f" the epoch has it / 라우트 {r}: 상한 조각이 이번 에폭에 없는 행({rid!r})을 요구합니다")
+                chosen.append(pool[rid].pop())
+            rng.shuffle(chosen)
+            for start in range(0, need, G):
+                windows.append(Window(r, False, tuple(chosen[start:start + G])))
+        else:
+            for start in range(0, len(rows), G):
+                w = rows[start:start + G]
+                if len(w) < G:
+                    # top up from the route's rows outside this window first (no repeats while possible)
+                    w = w + _fill(rng, G - len(w), w, rows[:start], rows)
+                windows.append(Window(r, False, tuple(w)))
         n_boost = counts[r].boost
         if n_boost:
             # a shuffled cycle over the route's rows; at a new pass the rows already in the open window go last
@@ -196,10 +283,10 @@ def _sources(dataset_group: Any) -> List[Tuple[Any, Any]]:
     return [(ds, getattr(ds, "dreambooth_dataset_delegate", None) or ds) for ds in datasets]
 
 
-def index_layout(dataset_group: Any) -> List[Tuple[str, int]]:
-    """(image key, route) of every DatasetGroup index under the datasets' current bucket layout (batch size 1)."""
-    layout: List[Tuple[str, int]] = []
-    for ds, src in _sources(dataset_group):
+def _layout_rows(dataset_group: Any) -> List[Tuple[int, str, int]]:
+    """(dataset number, image key, route) of every DatasetGroup index under the datasets' current bucket layout."""
+    layout: List[Tuple[int, str, int]] = []
+    for n, (ds, src) in enumerate(_sources(dataset_group)):
         indices = src.buckets_indices
         if len(indices) != len(ds):
             raise _err(f"dataset length {len(ds)} differs from its bucket batch list ({len(indices)})",
@@ -207,8 +294,13 @@ def index_layout(dataset_group: Any) -> List[Tuple[str, int]]:
         for bi in indices:
             key = src.batch_buckets[bi.bucket_index][bi.batch_index * bi.bucket_batch_size]
             r = getattr(src.image_data[key], "route_expert_id", None)
-            layout.append((key, SHARED_ROUTE if r is None else int(r)))
+            layout.append((n, key, SHARED_ROUTE if r is None else int(r)))
     return layout
+
+
+def index_layout(dataset_group: Any) -> List[Tuple[str, int]]:
+    """(image key, route) of every DatasetGroup index under the datasets' current bucket layout (batch size 1)."""
+    return [(key, r) for _, key, r in _layout_rows(dataset_group)]
 
 
 def index_routes(dataset_group: Any) -> List[int]:
@@ -398,11 +490,26 @@ def summary_lines(counts: Mapping[int, RouteCount], cfg: Any, group: int) -> Lis
             "  on a boost step the LR scheduler advances like on any step and max_grad_norm clips the expert gradient"
             " alone / 부스트 스텝도 LR 스케줄러는 한 스텝 진행하고, max_grad_norm 은 전문가 기울기만으로 자릅니다"
         )
+    if getattr(cfg, "expert_cap", None) is not None:
+        lines.append(
+            f"routed_expert_cap: {','.join(str(int(c)) for c in cfg.expert_cap)} (0 = no cap); a capped expert trains on"
+            " a rotating subset of its rows each epoch / 상한 걸린 전문가는 에폭마다 행을 돌아가며 일부만 씁니다"
+        )
     for r, c in counts.items():
         name = route_label(cfg, r)
         labels = tuple(getattr(cfg, "labels", ()) or ())
         if 0 <= r < len(labels) and labels[r] and labels[r] != name:
             name = f"{name} ({labels[r]})"
+        if c.capped_from:
+            per = c.rows / (c.base * G)
+            lines.append(
+                f"  route {r:>2} {name}: {c.rows} rows -> base {c.base} windows (capped from {c.capped_from}: a rotating"
+                f" {c.base * G}-row subset, every row once per {per:.2f} epochs) + boost {c.boost} = {c.windows} steps,"
+                f" {c.windows * G} rows per epoch / {c.rows}장 -> 기본 {c.base}묶음(상한, 원래 {c.capped_from}묶음:"
+                f" 에폭마다 돌아가며 {c.base * G}장, {per:.2f}에폭에 한 바퀴) + 부스트 {c.boost} = {c.windows}스텝,"
+                f" 에폭당 {c.windows * G}장"
+            )
+            continue
         lines.append(
             f"  route {r:>2} {name}: {c.rows} rows -> base {c.base} windows (+{c.top_up} top-up rows)"
             f" + boost {c.boost} = {c.windows} steps, {c.windows * G} rows per epoch"
@@ -420,10 +527,12 @@ def metadata(counts: Mapping[int, RouteCount], cfg: Any, group: int, seed: Optio
     ratio = getattr(cfg, "expert_ratio", None)
     windows = {
         route_label(cfg, r): {"route": r, "rows": c.rows, "base": c.base, "top_up": c.top_up, "boost": c.boost,
-                              "steps": c.windows}
+                              "steps": c.windows, **({"capped_from": c.capped_from} if c.capped_from else {})}
         for r, c in counts.items()
     }
     info: Dict[str, Any] = {"group": int(group), "steps_per_epoch": steps_per_epoch(counts)}
+    if getattr(cfg, "expert_cap", None) is not None:
+        info["expert_cap"] = [int(c) for c in cfg.expert_cap]
     if seed is not None:
         info["seed"] = int(seed)  # the window order is planned from it
     info["routes"] = windows
@@ -450,13 +559,14 @@ class RoutedWindowSampler(torch.utils.data.Sampler):
         self.seed = int(seed or 0)
         self.epoch_value = epoch_value
         self.ratio = getattr(cfg, "expert_ratio", None)
+        self.cap = getattr(cfg, "expert_cap", None)
         self.trainable = tuple(cfg.trainable_experts)
         if epoch_value is not None and hasattr(dataset_group, "attach_epoch_value"):
             dataset_group.attach_epoch_value(epoch_value)  # the trainer attaches the same Value; the fetch syncs to it
         self._shadow = _ShadowLayout(dataset_group)
         routes = index_routes(self._shadow)
         self.counts = window_counts({r: len(v) for r, v in rows_by_route(routes).items()}, self.group, self.ratio,
-                                    self.trainable)
+                                    self.trainable, self.cap)
         self._len = steps_per_epoch(self.counts) * self.group
         self.last_epoch: Optional[int] = None
         self.last_windows: List[Window] = []
@@ -467,9 +577,10 @@ class RoutedWindowSampler(torch.utils.data.Sampler):
 
     def plan(self, epoch: int) -> List[Window]:
         self._shadow.set_current_epoch(int(epoch))
-        layout = index_layout(self._shadow)
+        rows = _layout_rows(self._shadow)
+        layout = [(k, r) for _, k, r in rows]
         windows = plan_epoch(rows_by_route([r for _, r in layout]), self.group, self.seed, int(epoch), self.ratio,
-                             self.trainable)
+                             self.trainable, self.cap, [(n, k) for n, k, _ in rows] if self.cap is not None else None)
         if len(windows) * self.group != self._len:
             raise RuntimeError(
                 f"routed_group_steps: epoch {epoch} has {len(windows)} windows, {self._len // self.group} were counted"

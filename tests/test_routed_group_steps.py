@@ -111,7 +111,7 @@ class _RoutedRows(train_util.BaseDataset):
     """A train_util.BaseDataset with the bucket structure make_buckets leaves (real set_current_epoch / shuffle_buckets /
     sync_epoch), image_data with route_expert_id, and the route_expert_ids example key of BaseDataset.__getitem__."""
 
-    def __init__(self, routes_per_bucket, seed, prefix, batch_size=1):
+    def __init__(self, routes_per_bucket, seed, prefix, batch_size=1, repeats=1):
         super().__init__((512, 512), 1.0, False, False)
         self.batch_size = batch_size
         self.image_data = {}
@@ -120,7 +120,7 @@ class _RoutedRows(train_util.BaseDataset):
             keys = [f"{prefix}_b{b}_{i}" for i in range(len(routes))]
             for k, r in zip(keys, routes):
                 self.image_data[k] = types.SimpleNamespace(route_expert_id=r)
-            self.batch_buckets.append(keys)
+            self.batch_buckets.append([k for k in keys for _ in range(repeats)])  # num_repeats: the key repeated
         self.num_train_images = sum(len(b) for b in self.batch_buckets)
         self.num_reg_images = self.num_val_images = 0
         self.batch_bucket_jitter_resos = [None] * len(self.batch_buckets)
@@ -493,7 +493,7 @@ def test_boost_window_under_block_compile():
 # ======================================================================================================================
 
 
-def _trainer_run(tmp_path, G, epochs, workers, stop_at=None, resume_at=None, exact=True):
+def _trainer_run(tmp_path, G, epochs, workers, stop_at=None, resume_at=None, exact=True, cfg=None):
     """The train_network.py loop in small: a real Accelerator (CPU) with gradient_accumulation_steps=G, the routed
     sampler, accelerator.skip_first_batches(n - 1) plus one `continue` on resume (as the trainer), save_state/load_state.
     Returns (windows of image keys per optimizer step run here, final weights)."""
@@ -505,7 +505,7 @@ def _trainer_run(tmp_path, G, epochs, workers, stop_at=None, resume_at=None, exa
     acc = Accelerator(cpu=True, gradient_accumulation_steps=G)
     group, ev = _group(), Value("i", 0)
     group.attach_epoch_value(ev)
-    sampler = rgs.RoutedWindowSampler(group, _cfg(), G, 42, ev)
+    sampler = rgs.RoutedWindowSampler(group, cfg or _cfg(), G, 42, ev)
     loader = torch.utils.data.DataLoader(group, batch_size=1, shuffle=False, sampler=sampler,
                                          collate_fn=train_util.collator_class(ev, Value("i", 0), group),
                                          num_workers=workers, persistent_workers=False)
@@ -821,3 +821,171 @@ def test_boost_and_base_alternate_under_block_compile_without_new_graphs():
         graphs.append(counters["stats"]["unique_graphs"])
     assert state.compiled_calls > 0 and state.eager_calls == 0
     assert graphs[1] > graphs[0] and graphs[4] == graphs[1]  # one boost variant, then every graph is reused
+
+
+# ======================================================================================================================
+# routed_expert_cap: a capped expert gets at most C base windows per epoch, from a rotating subset of its rows
+# ======================================================================================================================
+
+
+def test_cap_window_counts():
+    c = rgs.window_counts(EXAMPLE_ROWS, 10, None, (0, 1, 2), (0, 20, 0))
+    assert [(c[r].base, c[r].top_up, c[r].boost, c[r].capped_from) for r in (0, 1, 2, -1)] == [
+        (22, 0, 0, 0), (20, 0, 0, 32), (4, 3, 0, 0), (14, 5, 0, 0)]
+    assert rgs.steps_per_epoch(c) == 60
+    c = rgs.window_counts(EXAMPLE_ROWS, 10, None, (0, 1, 2), (40, 40, 40))  # a cap above the base changes nothing
+    assert all(x.capped_from == 0 for x in c.values()) and c == rgs.window_counts(EXAMPLE_ROWS, 10)
+    c = rgs.window_counts(EXAMPLE_ROWS, 10, (1.0, 1.0, 1.0), (0, 1, 2), (0, 20, 0))  # the ratio sees the capped base
+    assert [c[r].windows for r in (0, 1, 2)] == [22, 22, 22] and [c[r].boost for r in (0, 1, 2)] == [0, 2, 18]
+    with pytest.raises(ValueError, match="2 values for 3"):
+        rgs.window_counts(EXAMPLE_ROWS, 10, None, (0, 1, 2), (1, 1))
+    with pytest.raises(ValueError, match=">= 0"):
+        rgs.window_counts(EXAMPLE_ROWS, 10, None, (0, 1, 2), (1, -1, 1))
+
+
+def test_cap_slice_rotates_through_every_row():
+    ids = list(range(23)) + [5, 7]  # 5 and 7 twice (num_repeats 2)
+    mult, need = Counter(ids), 10
+    slices = [rgs.cap_slice(ids, need, 42, 3, e) for e in range(1, 11)]  # 100 rows = 4 whole passes of 25
+    assert all(len(x) == need for x in slices)
+    assert Counter(i for x in slices for i in x) == Counter({k: 4 * v for k, v in mult.items()})
+    assert all(n <= mult[k] for x in slices for k, n in Counter(x).items())  # a slice repeats an id only as its repeats
+    assert rgs.cap_slice(ids, need, 42, 3, 0) == slices[0]  # epoch 0 (before the first) reads the first slice
+    assert rgs.cap_slice(list(reversed(ids)), need, 42, 3, 4) == slices[3]  # the input order does not matter
+    assert rgs.cap_slice(ids, need, 43, 3, 1) != slices[0] and rgs.cap_slice(ids, need, 42, 4, 1) != slices[0]
+    with pytest.raises(ValueError, match="needs more than"):
+        rgs.cap_slice(ids, 25, 42, 3, 1)
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_cap_slice_never_exceeds_the_repeats_with_heavy_repeats(seed):
+    # repeats up to 8 (a num_repeats 8 folder) and a slice close to a whole pass: the pass boundary must not hand a
+    # slice more copies of an image than it has repeats (found on the 12-10 dataset: naeun r8, taesol r4)
+    rnd = random.Random(seed)
+    ids = [i for i in range(40) for _ in range(rnd.choice([1, 1, 2, 4, 6, 8]))]
+    mult = Counter(ids)
+    for need in (len(ids) - 1, len(ids) * 9 // 10, len(ids) // 2 + 1, 7):
+        slices = [rgs.cap_slice(ids, need, seed, 1, e) for e in range(1, 25)]
+        assert all(len(x) == need for x in slices)
+        assert all(n <= mult[k] for x in slices for k, n in Counter(x).items()), need
+        whole = len(slices) * need // len(ids)  # whole passes inside the first 24 slices
+        stream = [i for x in slices for i in x][: whole * len(ids)]
+        assert Counter(stream) == Counter({k: whole * v for k, v in mult.items()})
+
+
+def test_plan_epoch_with_cap_rotates_the_capped_route():
+    rows_by_route = {0: list(range(0, 15)), 1: list(range(15, 22)), -1: list(range(22, 26))}
+    G, cap, trainable = 5, (2, 0), (0, 1)
+    counts = rgs.window_counts({r: len(v) for r, v in rows_by_route.items()}, G, None, trainable, cap)
+    assert (counts[0].base, counts[0].capped_from, counts[0].top_up) == (2, 3, 0)
+    seen, seen_ids = Counter(), Counter()
+    for epoch in (1, 2, 3):  # 3 x 10 rows = 2 passes over the 15 rows
+        w = rgs.plan_epoch(rows_by_route, G, 9, epoch, None, trainable, cap)
+        assert w == rgs.plan_epoch(rows_by_route, G, 9, epoch, None, trainable, cap)
+        assert len(w) == rgs.steps_per_epoch(counts)
+        cw = [x for x in w if x.route == 0 and not x.expert_only]
+        assert len(cw) == 2 and len({i for x in cw for i in x.rows}) == 10  # distinct rows inside an epoch
+        seen.update(i for x in cw for i in x.rows)
+        assert {i for x in w if x.route == 1 for i in x.rows} == set(rows_by_route[1])  # uncapped: the base pass
+        # row ids: route 0 is 5 images x 3 repeats, and which index holds which image moves every epoch (the bucket
+        # shuffle); the slice follows the ids
+        ids = {i: ("img", (i + epoch) % 5) if i < 15 else ("other", i) for i in range(26)}
+        wi = rgs.plan_epoch(rows_by_route, G, 9, epoch, None, trainable, cap, ids)
+        got = Counter(ids[i] for x in wi if x.route == 0 for i in x.rows)
+        assert sum(got.values()) == 10 and max(got.values()) <= 3
+        seen_ids.update(got)
+    assert seen == Counter({i: 2 for i in rows_by_route[0]})
+    assert seen_ids == Counter({("img", k): 6 for k in range(5)})
+    # a cap that caps nothing leaves the plan exactly as without the key
+    assert rgs.plan_epoch(rows_by_route, G, 9, 2, None, trainable, (9, 9)) == rgs.plan_epoch(rows_by_route, G, 9, 2)
+
+
+def _repeat_group(seed=7):
+    # the same keys in two datasets (two resolution tiers) and num_repeats 2 in the first
+    rnd = random.Random(5)
+    routes = [rnd.choice([0, 0, 1, None]) for _ in range(30)]
+    ds0 = _RoutedRows([routes[:12], routes[12:]], seed, "img", repeats=2)
+    ds1 = _RoutedRows([routes[:12]], seed, "img")
+    return train_util.DatasetGroup([ds0, ds1])
+
+
+def _cap_cfg(cap, ratio=None):
+    return types.SimpleNamespace(group_steps=True, expert_ratio=ratio, expert_cap=cap, trainable_experts=(0, 1),
+                                 triggers=("a", "b"))
+
+
+def test_sampler_with_cap_rotates_by_dataset_and_key():
+    G = 4
+    base = rgs.window_counts({r: len(v) for r, v in rgs.rows_by_route(rgs.index_routes(_repeat_group())).items()}, G)
+    C = base[0].base - 2
+    group, ev = _repeat_group(), Value("i", 0)
+    group.attach_epoch_value(ev)
+    sampler = rgs.RoutedWindowSampler(group, _cap_cfg((C, 0)), G, 42, ev)
+    assert sampler.counts[0].base == C and sampler.counts[0].capped_from == base[0].base
+    ids = [(d, k) for d, (ds, src) in enumerate(rgs._sources(group)) for k in
+           (src.batch_buckets[bi.bucket_index][bi.batch_index] for bi in src.buckets_indices)]
+    route0 = Counter(i for i, r in zip(ids, rgs.index_routes(group)) if r == 0)
+    n = sum(route0.values())
+    assert any(v == 2 for v in route0.values()) and len({k for _, k in route0}) < len(route0)  # repeats, shared keys
+    m = n // math.gcd(n, C * G)  # epochs for whole passes
+    seen = Counter()
+    for epoch in range(1, m + 1):
+        ev.value = epoch
+        rows = list(sampler)
+        cum = group.cumulative_sizes
+        got = [((0 if i < cum[0] else 1), key) for i, r, _, key in rows if r == 0]
+        assert len(got) == C * G and all(v <= route0[k] for k, v in Counter(got).items())
+        seen.update(got)
+        if epoch <= 2:
+            _windows(list(_loader(group, sampler, ev)), G)  # the real fetch agrees with the plan
+    assert seen == Counter({k: v * (m * C * G // n) for k, v in route0.items()})
+
+
+def test_trainer_resume_mid_epoch_with_cap(tmp_path):
+    G = 4
+    base = rgs.window_counts({r: len(v) for r, v in rgs.rows_by_route(rgs.index_routes(_group())).items()}, G)
+    cfg = types.SimpleNamespace(**{**vars(_cfg()), "expert_cap": (base[0].base - 1, 0, 0)})
+    full, w_full = _trainer_run(tmp_path, G, 3, 0, cfg=cfg)
+    stop = len(full) // 3 * 2 + 2  # mid epoch 3
+    head, _ = _trainer_run(tmp_path, G, 3, 0, stop_at=stop, cfg=cfg)
+    assert head == full[:stop]
+    tail, w_tail = _trainer_run(tmp_path, G, 3, 0, resume_at=stop, cfg=cfg)
+    assert tail == full[stop:] and all(torch.equal(a, b) for a, b in zip(w_full, w_tail))
+
+
+def test_parse_expert_cap():
+    assert _parse(routed_group_steps=True).expert_cap is None
+    assert _parse(routed_group_steps=True, routed_expert_cap="70,0,70,70").expert_cap == (70, 0, 70, 70)
+    assert _parse(routed_group_steps=True, routed_expert_cap="none").expert_cap is None
+    assert _parse(routed_group_steps=True, routed_expert_cap="0,0,0,0").expert_cap is None
+    with pytest.raises(ValueError, match="needs routed_group_steps=true"):
+        _parse(routed_expert_cap="1,1,1,1")
+    with pytest.raises(ValueError, match="has 3 values, expected 4"):
+        _parse(routed_group_steps=True, routed_expert_cap="1,1,1")
+    with pytest.raises(ValueError, match=">= 0"):
+        _parse(routed_group_steps=True, routed_expert_cap="1,-1,1,1")
+    for bad in ("1,1.5,1,1", "1,a,1,1"):
+        with pytest.raises(ValueError, match="whole numbers"):
+            _parse(routed_group_steps=True, routed_expert_cap=bad)
+    for bad in ("1,,1,1", "1,'',1,1,1", '1,"",1,1', "[1,1,1,1,]"):
+        with pytest.raises(ValueError, match="empty value"):
+            _parse(routed_group_steps=True, routed_expert_cap=bad)
+    with pytest.raises(ValueError, match="empty value"):  # a list value (programmatic callers)
+        routed_lokr.parse_config({**{k: str(v) for k, v in BASE_NET_KW.items()}, "routed_group_steps": "True",
+                                  "routed_expert_cap": [1, 1, "", 1, 1]})
+    assert _parse(routed_group_steps=True, routed_expert_cap=" [ '70', 0 , 70,70 ] ").expert_cap == (70, 0, 70, 70)
+    assert _parse(routed_expert_cap="0,0,0,0").expert_cap is None  # all zeros = the key left out, group steps or not
+
+
+def test_cap_start_up_lines_and_metadata():
+    cfg = types.SimpleNamespace(**{**vars(_cfg(None)), "expert_cap": (0, 20, 0)})
+    counts = rgs.window_counts(EXAMPLE_ROWS, 10, None, cfg.trainable_experts, cfg.expert_cap)
+    lines = rgs.summary_lines(counts, cfg, 10)
+    assert any(s.startswith("routed_expert_cap: 0,20,0 (0 = no cap)") for s in lines)
+    y = [s for s in lines if "yakoutake" in s]
+    assert len(y) == 1 and "311 rows -> base 20 windows (capped from 32: a rotating 200-row subset" in y[0]
+    assert "+ boost 0 = 20 steps, 200 rows per epoch" in y[0]
+    assert "kuritake: 220 rows -> base 22 windows (+0 top-up rows) + boost 0 = 22 steps" in " ".join(lines)
+    win = json.loads(rgs.metadata(counts, cfg, 10, 42)["ss_routed_group_windows"])
+    assert win["expert_cap"] == [0, 20, 0] and win["routes"]["yakoutake"]["capped_from"] == 32
+    assert "capped_from" not in win["routes"]["kuritake"] and win["steps_per_epoch"] == 60

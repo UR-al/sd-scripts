@@ -149,6 +149,9 @@ class RoutedLokrConfig:
     # "boost" windows train that expert only (shared branch and dora_scale get no gradient)
     group_steps: bool = False
     expert_ratio: Optional[Tuple[float, ...]] = None
+    # routed_expert_cap (needs routed_group_steps): one int per trainable expert, the most base windows the expert gets
+    # in one epoch (0 = no cap); a capped expert trains on a rotating subset of its rows (library/routed_group_steps.py)
+    expert_cap: Optional[Tuple[int, ...]] = None
 
     @property
     def num_experts(self) -> int:
@@ -313,6 +316,36 @@ def parse_config(kw: dict) -> RoutedLokrConfig:
             raise _err("routed_expert_ratio needs routed_group_steps=true (the ratio is counted in grouped steps)",
                        "routed_expert_ratio 는 routed_group_steps=true 와 함께만 쓸 수 있습니다(비율을 묶음 스텝으로 셉니다)")
 
+    raw_cap = kw.get("routed_expert_cap")
+    cap_tokens: List[str] = []  # the same token rules as routed_expert_ratio: quotes stripped, str or list
+    if isinstance(raw_cap, str):
+        text = raw_cap.strip()
+        if (text.startswith("[") and text.endswith("]")) or (text.startswith("(") and text.endswith(")")):
+            text = text[1:-1]
+        if text.strip() and text.strip().lower() != "none":
+            cap_tokens = [s.strip().strip("'\"") for s in text.split(",")]
+    elif isinstance(raw_cap, (list, tuple)):
+        cap_tokens = [str(s).strip().strip("'\"") for s in raw_cap]
+    if any(not t for t in cap_tokens):
+        raise _err(f"routed_expert_cap={raw_cap!r}: an empty value (e.g. '70,,70' or a trailing comma)",
+                   f"routed_expert_cap={raw_cap!r}: 빈 값이 있습니다(예: '70,,70' 또는 끝의 쉼표)")
+    cap_items = _csv_tuple(raw_cap, "routed_expert_cap")
+    expert_cap: Optional[Tuple[int, ...]] = None
+    if cap_items is not None and not (len(cap_items) == 1 and cap_items[0].lower() == "none"):
+        try:
+            expert_cap = tuple(int(s) for s in cap_items)
+        except ValueError:
+            raise _err(f"routed_expert_cap={raw_cap!r}: expected comma-separated whole numbers (0 = no cap)",
+                       f"routed_expert_cap={raw_cap!r}: 쉼표로 구분된 정수여야 합니다(0 = 상한 없음)") from None
+        if any(c < 0 for c in expert_cap):
+            raise _err(f"routed_expert_cap={list(expert_cap)}: every value must be >= 0 (0 = no cap)",
+                       f"routed_expert_cap={list(expert_cap)}: 모든 값은 0 이상이어야 합니다(0 = 상한 없음)")
+        if not any(expert_cap):
+            expert_cap = None  # all 0: no cap anywhere, the same as leaving the key out (also without group steps)
+        elif not group_steps:
+            raise _err("routed_expert_cap needs routed_group_steps=true (the cap is counted in grouped steps)",
+                       "routed_expert_cap 는 routed_group_steps=true 와 함께만 쓸 수 있습니다(상한을 묶음 스텝으로 셉니다)")
+
     values: Dict[str, Any] = dict(
         triggers=triggers,
         labels=labels,
@@ -340,6 +373,7 @@ def parse_config(kw: dict) -> RoutedLokrConfig:
         expert_lr_ratio=float(expert_lr_ratio),
         group_steps=group_steps,
         expert_ratio=expert_ratio,
+        expert_cap=expert_cap,
     )
     if parent_path:
         from library import routed_lokr_append
@@ -355,6 +389,15 @@ def parse_config(kw: dict) -> RoutedLokrConfig:
                        f" expert {trainable}" + (" (append mode: the parent's frozen experts are not counted)"
                                                   if values.get("frozen_experts") else ""),
                        f"routed_expert_ratio 의 가중치 개수({len(expert_ratio)})가 학습하는 전문가 수({len(trainable)},"
+                       f" {trainable})와 다릅니다" + (" (추가 학습: 얼린 부모 전문가는 세지 않음)"
+                                                   if values.get("frozen_experts") else ""))
+    if expert_cap is not None:
+        trainable = list(values["triggers"][int(values.get("frozen_experts", 0) or 0):])
+        if len(expert_cap) != len(trainable):
+            raise _err(f"routed_expert_cap has {len(expert_cap)} values, expected {len(trainable)}: one per trainable"
+                       f" expert {trainable}" + (" (append mode: the parent's frozen experts are not counted)"
+                                                  if values.get("frozen_experts") else ""),
+                       f"routed_expert_cap 의 값 개수({len(expert_cap)})가 학습하는 전문가 수({len(trainable)},"
                        f" {trainable})와 다릅니다" + (" (추가 학습: 얼린 부모 전문가는 세지 않음)"
                                                    if values.get("frozen_experts") else ""))
     return RoutedLokrConfig(**values)
