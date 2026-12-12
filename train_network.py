@@ -22,6 +22,7 @@ import torch.nn as nn
 from torch.types import Number
 from library.device_utils import init_ipex, clean_memory_on_device
 from library import cuda_memory, micro_batch
+from library.loss_metrics import DeferredLossMetrics, accumulate_metric
 from library.edm2_loss_utils import prepare_edm2_loss_weighting, plot_edm2_loss_weighting_check, plot_edm2_loss_weighting
 from library.ramtorch_util import apply_ramtorch_to_module
 
@@ -31,7 +32,7 @@ init_ipex()
 from accelerate import Accelerator
 from diffusers import DDPMScheduler
 from diffusers.models.autoencoders.autoencoder_kl import AutoencoderKL
-from library import deepspeed_utils, model_util, sai_model_spec, strategy_base, strategy_sd, sai_model_spec
+from library import deepspeed_utils, model_util, sai_model_spec, strategy_base, strategy_sd
 from library import anchor_loss, dora_lr, lycoris_args, timestep_presets
 from library import adv_cache, dist_match
 from library import hf_token_loss
@@ -1862,7 +1863,7 @@ class NetworkTrainer:
                 # M shape: (B, 1, H, W), loss shape: (B, C, H, W) or (B, seq_len)
                 if loss.ndim == 4 and loss.shape[2:] == M.shape[2:]:
                     loss = loss * M
-                    self._wavelet_mask_ratio = M.mean().item()
+                    self._wavelet_mask_ratio = M.mean()
                 elif loss.ndim == 2:
                     # For packed/sequence models, skip masking (shape mismatch)
                     self._wavelet_mask_ratio = 0.0
@@ -1927,7 +1928,7 @@ class NetworkTrainer:
         self.ffl_loss_value = None
         if is_train and self.ffl_enabled and self.ffl_module is not None:
             ffl_loss = self.ffl_module(noise_pred, target)
-            self.ffl_loss_value = ffl_loss.detach().item()
+            self.ffl_loss_value = ffl_loss.detach()
             final_loss = final_loss + ffl_loss
 
         # Patch Topology Loss: VAE-free spatial self-similarity topology matching
@@ -1994,7 +1995,7 @@ class NetworkTrainer:
                     else:
                         effective_weight = warmup_gate * self.patch_topology_full_weight
 
-                    self.patch_topology_loss_value = patch_topo_loss_mean.detach().item()
+                    self.patch_topology_loss_value = patch_topo_loss_mean.detach()
                     self.patch_topology_effective_weight = effective_weight
                     final_loss = final_loss + effective_weight * patch_topo_loss_mean
 
@@ -3026,7 +3027,8 @@ class NetworkTrainer:
             val_dataset_group.set_current_strategies()
 
         # DataLoaderのプロセス数：0 は persistent_workers が使えないので注意
-        n_workers = min(args.max_data_loader_n_workers, os.cpu_count())  # cpu_count or max_data_loader_n_workers
+        n_workers = min(args.max_data_loader_n_workers, os.cpu_count() or 1)
+        transfer_kwargs = train_util.dataloader_transfer_kwargs(args, n_workers)
 
         train_dataloader_generator = torch.Generator(device="cpu")
         train_dataloader_generator_init_seed = train_dataloader_generator.initial_seed()
@@ -3073,8 +3075,8 @@ class NetworkTrainer:
             persistent_workers=train_util.dataloader_persistent_workers(
                 args.persistent_data_loader_workers, n_workers, refreshes_train_dataset
             ),
-            pin_memory=args.pin_data_loader_memory or args.pin_memory,
             generator=train_dataloader_generator,
+            **transfer_kwargs,
         )
 
         if val_dataset_group is not None:
@@ -3084,8 +3086,8 @@ class NetworkTrainer:
                 batch_size=1,
                 collate_fn=collator,
                 num_workers=n_workers,
-                persistent_workers=args.persistent_data_loader_workers,
-                pin_memory=args.pin_data_loader_memory or args.pin_memory,
+                persistent_workers=train_util.dataloader_persistent_workers(args.persistent_data_loader_workers, n_workers, False),
+                **transfer_kwargs,
             )
 
         # --step_rows N (library/micro_batch.py): the optimizer step is N rows packed from consecutive bucket batches (the
@@ -4333,6 +4335,14 @@ class NetworkTrainer:
         _use_step_func = hasattr(_raw_optimizer, 'step_func') and callable(getattr(_raw_optimizer, 'step_func'))
         _step_func_loss_accum = 0.0
 
+        # Only defer metrics. step_func still needs an immediate loss at the gradient's normalization.
+        defer_metrics = getattr(args, "defer_loss_sync", False) and (
+            args.gradient_accumulation_steps > 1 or args.edm2_loss_weighting
+            or self.ffl_enabled or self.patch_topology_enabled or self.wavelet_masking_enabled
+            or self.hf_scale > 0.0 or self.anchor_scale > 0.0 or self.adv_scale > 0.0
+        )
+        pending_metrics = DeferredLossMetrics() if defer_metrics else None
+
         # For --sample_at_first
         if train_util.sample_images_check(args, 0, global_step) or train_util.calculate_val_loss_check(args, global_step, 0, val_dataloader, train_dataloader):
             with torch.no_grad():
@@ -4646,32 +4656,31 @@ class NetworkTrainer:
                             edm2_model=edm2_model,
                         )
 
-                        # Track FFL loss for logging
-                        if self.ffl_enabled and self.ffl_loss_value is not None:
-                            current_global_step_ffl = (current_global_step_ffl or 0.0) + self.ffl_loss_value * chunk_weight
-
-                        # Track Patch Topology loss for logging
-                        if self.patch_topology_enabled and self.patch_topology_loss_value is not None:
-                            current_global_step_patch_topo = (
-                                (current_global_step_patch_topo or 0.0) + self.patch_topology_loss_value * chunk_weight
+                        # Chunk weights sum to one batch. Collect logging values before backward.
+                        if self.ffl_enabled:
+                            current_global_step_ffl = accumulate_metric(
+                                pending_metrics, "ffl", current_global_step_ffl, self.ffl_loss_value, chunk_weight
                             )
-
-                        # Track wavelet mask ratio for logging
+                        if self.patch_topology_enabled:
+                            current_global_step_patch_topo = accumulate_metric(
+                                pending_metrics, "patch_topo", current_global_step_patch_topo, self.patch_topology_loss_value, chunk_weight
+                            )
                         if self.wavelet_masking_enabled:
-                            current_global_step_wav_mask = (current_global_step_wav_mask or 0.0) + self._wavelet_mask_ratio * chunk_weight
-
-                        # Track High-Frequency Token loss for logging (materialized at the
-                        # existing periodic sync — the hot path keeps a detached tensor)
-                        if self.hf_scale > 0.0 and self.hf_loss_value is not None:
-                            current_global_step_hf = (current_global_step_hf or 0.0) + self.hf_loss_value.item() * chunk_weight
-
-                        # Track multiscale anchor loss for logging (materialized at the
-                        # existing periodic sync — the hot path keeps a detached tensor)
-                        if self.anchor_scale > 0.0 and self.anchor_loss_value is not None:
-                            current_global_step_anchor = (current_global_step_anchor or 0.0) + self.anchor_loss_value.item() * chunk_weight
-
-                        if self.adv_scale > 0.0 and self.adv_loss_value is not None:
-                            current_global_step_adv = (current_global_step_adv or 0.0) + self.adv_loss_value.item() * chunk_weight
+                            current_global_step_wav_mask = accumulate_metric(
+                                pending_metrics, "wav_mask", current_global_step_wav_mask, self._wavelet_mask_ratio, chunk_weight
+                            )
+                        if self.hf_scale > 0.0:
+                            current_global_step_hf = accumulate_metric(
+                                pending_metrics, "hf", current_global_step_hf, self.hf_loss_value, chunk_weight
+                            )
+                        if self.anchor_scale > 0.0:
+                            current_global_step_anchor = accumulate_metric(
+                                pending_metrics, "anchor", current_global_step_anchor, self.anchor_loss_value, chunk_weight
+                            )
+                        if self.adv_scale > 0.0:
+                            current_global_step_adv = accumulate_metric(
+                                pending_metrics, "adv", current_global_step_adv, self.adv_loss_value, chunk_weight
+                            )
 
                         if c_loss.ndim != 0:
                             c_loss = c_loss.mean()
@@ -4944,16 +4953,30 @@ class NetworkTrainer:
                     if plot_edm2_loss_weighting_check(args, global_step):
                         plot_edm2_loss_weighting(args, global_step, edm2_model, noise_scheduler.config.num_train_timesteps, accelerator.device)
 
-                current_global_step_loss += loss.detach().item()
-                if args.edm2_loss_weighting:
-                    current_global_step_loss_scaled += loss_scaled.detach().item()
-                    current_global_step_loss_edm2 += edm2_loss.detach().item()
+                if pending_metrics is not None:
+                    pending_metrics.add("loss", loss)
+                    if args.edm2_loss_weighting:
+                        pending_metrics.add("scaled", loss_scaled)
+                        pending_metrics.add("edm2", edm2_loss)
                 else:
-                    current_global_step_loss_scaled = None
-                    current_global_step_loss_edm2 = None
+                    current_global_step_loss += loss.detach().item()
+                    if args.edm2_loss_weighting:
+                        current_global_step_loss_scaled += loss_scaled.detach().item()
+                        current_global_step_loss_edm2 += edm2_loss.detach().item()
                 # Note: FFL loss is already tracked above (accumulated per micro-step)
 
                 if accelerator.sync_gradients:
+                    if pending_metrics is not None:
+                        totals = pending_metrics.drain()
+                        current_global_step_loss = totals["loss"]
+                        current_global_step_loss_scaled = totals.get("scaled")
+                        current_global_step_loss_edm2 = totals.get("edm2")
+                        current_global_step_ffl = totals.get("ffl", current_global_step_ffl)
+                        current_global_step_patch_topo = totals.get("patch_topo", current_global_step_patch_topo)
+                        current_global_step_wav_mask = totals.get("wav_mask", current_global_step_wav_mask)
+                        current_global_step_hf = totals.get("hf", current_global_step_hf)
+                        current_global_step_anchor = totals.get("anchor", current_global_step_anchor)
+                        current_global_step_adv = totals.get("adv", current_global_step_adv)
                     loss_recorder.add(current_global_step_loss / accumulation_counter)
                     if args.edm2_loss_weighting:
                         loss_scaled_recorder.add(current_global_step_loss_scaled / accumulation_counter)
@@ -5148,7 +5171,7 @@ def setup_parser() -> argparse.ArgumentParser:
     train_util.add_sd_models_arguments(parser)
     sai_model_spec.add_model_spec_arguments(parser)
     train_util.add_dataset_arguments(parser, True, True, True)
-    train_util.add_training_arguments(parser, True)
+    train_util.add_training_arguments(parser, True, with_dataloader=True)
     train_util.add_masked_loss_arguments(parser)
     deepspeed_utils.add_deepspeed_arguments(parser)
     train_util.add_optimizer_arguments(parser)
@@ -5509,15 +5532,10 @@ def setup_parser() -> argparse.ArgumentParser:
     )
 
     parser.add_argument(
-        "--pin_data_loader_memory",
+        "--defer_loss_sync",
         action="store_true",
-        help="Pins dataloader memory, may speed up dataloader operations.",
-    )
-
-    parser.add_argument(
-        "--pin_memory",
-        action="store_true",
-        help="Pin memory for faster GPU loading / GPU の読み込みを高速化するためのピンメモリ",
+        help="Read detached training loss metrics once per optimizer step. Useful with accumulation or auxiliary losses. "
+             "Keeps scalar copies until the step ends. Optimizers that need a loss value still read it immediately.",
     )
 
     parser.add_argument(

@@ -3434,6 +3434,7 @@ def test_trainer_checkpoint_exports_ortholora_without_timestep_mask(tmp_path, mo
     import time
     from pathlib import Path
     from safetensors.torch import load_file
+    from library.run_control import RunController
 
     source = Path(__file__).resolve().parents[1] / "train_network.py"
     tree = ast.parse(source.read_text(encoding="utf-8"))
@@ -3441,7 +3442,7 @@ def test_trainer_checkpoint_exports_ortholora_without_timestep_mask(tmp_path, mo
     scope = dict(os=os, time=time, args=types.SimpleNamespace(output_dir=str(tmp_path), no_metadata=False,
                  huggingface_repo_id=None), accelerator=types.SimpleNamespace(print=lambda *a: None),
                  metadata={}, minimum_metadata={}, save_dtype=torch.float32,
-                 self=types.SimpleNamespace(get_sai_model_spec=lambda args: {}))
+                 self=types.SimpleNamespace(get_sai_model_spec=lambda args: {}, run_controller=RunController(None)))
     exec(compile(ast.Module(body=[save], type_ignores=[]), str(source), "exec"), scope)
 
     model = make_model(dtype=torch.float32)
