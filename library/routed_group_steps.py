@@ -475,8 +475,10 @@ def resume_start(resumed_step: int, num_batches: int, grad_accum: int, skip_unti
 
 def compile_variants(counts: Mapping[int, RouteCount], cfg: Any) -> int:
     """Block compile: the route variants of each Block graph per band - one per route, plus one per boosted expert
-    while the shared branch trains (append mode: the frozen shared branch gives a boost step the base step's graph)."""
-    frozen = int(getattr(cfg, "frozen_experts", 0) or 0) > 0
+    while the shared branch trains (routed_parent / routed_shared_from: the frozen shared branch gives a boost step the
+    base step's graph)."""
+    frozen = bool(getattr(cfg, "parent_path", "") or getattr(cfg, "shared_from_path", "")) or \
+        int(getattr(cfg, "frozen_experts", 0) or 0) > 0
     return len(counts) + (0 if frozen else sum(1 for c in counts.values() if c.boost))
 
 
@@ -503,6 +505,12 @@ def summary_lines(counts: Mapping[int, RouteCount], cfg: Any, group: int) -> Lis
         lines.append(
             "  on a boost step the LR scheduler advances like on any step and max_grad_norm clips the expert gradient"
             " alone / 부스트 스텝도 LR 스케줄러는 한 스텝 진행하고, max_grad_norm 은 전문가 기울기만으로 자릅니다"
+        )
+    if getattr(cfg, "shared_from_path", ""):
+        lines.append(
+            "  routed_shared_from: the shared branch and dora_scale are frozen, so every window (base or boost) trains"
+            " the expert only; one compiled graph per route / 공통 가지와 dora_scale 이 얼려 있어 모든 묶음(기본·부스트)이"
+            " 전문가만 학습, 라우트당 컴파일 그래프 하나"
         )
     if getattr(cfg, "expert_cap_rows", None) is not None:
         eff = effective_expert_cap(cfg, G) or ()

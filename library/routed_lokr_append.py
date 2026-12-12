@@ -226,12 +226,13 @@ def merge_parent_config(kw: dict, values: Dict[str, Any], parent_path: str, labe
             f"network_args 가 부모 파일과 다릅니다: {', '.join(conflicts)}. 새 전문가는 부모와 같은 구조여야 합니다"
             "(이 인자를 빼거나 부모 값으로 맞추세요)",
         )
-    if str(kw.get("routed_unmatched", kw.get("unmatched_policy", "error")) or "error").strip().lower() != "error":
+    unmatched = str(kw.get("routed_unmatched", kw.get("unmatched_policy", "error")) or "error").strip().lower()
+    if unmatched not in ("error", "skip"):
         raise rl._err("routed_unmatched=shared_only is not supported with routed_parent (the shared branch is frozen,"
-                      " shared-only images would train nothing)",
+                      " shared-only images would train nothing); use error or skip",
                       "routed_parent 에서는 routed_unmatched=shared_only 를 쓸 수 없습니다(공통이 얼려 있어 공통만 가는"
-                      " 그림은 아무것도 학습하지 않음)")
-    out["unmatched_policy"] = "error"
+                      " 그림은 아무것도 학습하지 않음). error 또는 skip 을 쓰세요")
+    out["unmatched_policy"] = unmatched
 
     new_triggers = tuple(values["triggers"])
     dup = [t for t in new_triggers if t in parent_triggers]
@@ -621,8 +622,8 @@ def check_after_first_backward(network, mods: Sequence[nn.Module], log=logger) -
     k_full = int(parent.cfg.num_experts)
     new = [p for m in mods for e in range(parent.k_old, k_full) for p in m.experts[e].parameters()]
     with_grad = sum(1 for p in new if p.grad is not None)
-    log.info(f"routed-lokr append: first backward ok - frozen parent tensors unchanged with no gradient;"
-             f" {with_grad}/{len(new)} new expert tensors have gradients")
+    log.info(f"{getattr(parent, 'label', 'routed-lokr append')}: first backward ok - frozen tensors unchanged with no"
+             f" gradient; {with_grad}/{len(new)} trained expert tensors have gradients")
 
 
 def frozen_sample_prompts(prompts: Sequence[Dict[str, Any]], cfg: "rl.RoutedLokrConfig", path: str) -> List[str]:

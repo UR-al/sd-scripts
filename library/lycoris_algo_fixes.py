@@ -4303,6 +4303,9 @@ def _split_routed_optimizer_groups(
     if int(getattr(rcfg, "frozen_experts", 0) or 0):
         frozen_note = (f"; routed_parent: shared branch, m_S and experts 0..{rcfg.frozen_experts - 1} frozen,"
                        f" training experts {rcfg.frozen_experts}..{rcfg.num_experts - 1}")
+    elif getattr(rcfg, "shared_from_path", ""):
+        frozen_note = (f"; routed_shared_from: shared branch and m_S frozen (from"
+                       f" {os.path.basename(rcfg.shared_from_path)}), training experts 0..{rcfg.num_experts - 1}")
     logger.info(
         f"routed-lokr optimizer groups: {len(out_groups)} groups"
         f" (shared lr={shared_lr_val:g}, expert lr={expert_lr_val:g}, DoRA wd=0.0){frozen_note}"
@@ -4390,6 +4393,10 @@ def _after_routed_lokr_created(network, args, cfg: dict, logger=logger) -> None:
         from library import routed_lokr_append
 
         routed_lokr_append.attach(network, mods, logger, all_loras=_all_loras(network))
+    elif getattr(c, "shared_from_path", ""):
+        from library import routed_lokr_shared_from
+
+        routed_lokr_shared_from.attach(network, mods, logger, all_loras=_all_loras(network))
 
 
 def check_routed_parent_base(network, base_sha256: str, logger=logger) -> None:
@@ -4754,11 +4761,13 @@ def _save_weights_for_forge(network, orig_save, file, dtype, metadata, log) -> A
         if parent is not None:
             from library import routed_lokr_append
 
+            label = getattr(parent, "label", "routed_parent")
+            what = "the parent file" if getattr(parent, "k_old", 0) else "the source file"
             if os.path.normcase(os.path.realpath(file)) == os.path.normcase(os.path.realpath(parent.path)):
-                raise ValueError(f"routed_parent: refusing to overwrite the parent file {parent.path}"
-                                 f" / 부모 파일 {parent.path} 을 덮어쓰지 않습니다(출력 이름을 바꾸세요)")
+                raise ValueError(f"{label}: refusing to overwrite {what} {parent.path}"
+                                 f" / 원본 파일 {parent.path} 을 덮어쓰지 않습니다(출력 이름을 바꾸세요)")
             parent.check_base(base_sha or parent.run_base_sha256)
-            md[routed_lokr_append.PARENT_METADATA_KEY] = parent.lineage_json()
+            md[getattr(parent, "metadata_key", routed_lokr_append.PARENT_METADATA_KEY)] = parent.lineage_json()
     mixed = dtype in (torch.float16, torch.bfloat16) and any(
         k.endswith((".dora_scale", ".expert_dora_delta")) for k in converted
     )
@@ -5225,41 +5234,48 @@ def check_routed_lokr_args(args) -> None:
                    " (set lr_warmup_steps=0 to avoid double warmup)",
                    f"routed_local_warmup_steps={cfg.local_warmup_steps} 는 --lr_warmup_steps={gw} 와 함께 쓸 수 없습니다"
                    "(이중 워밍업 방지를 위해 lr_warmup_steps=0 으로 설정하세요)")
-    if int(getattr(cfg, "frozen_experts", 0) or 0):
-        # routed_parent: the parent experts are not loaded, so a sample prompt with their trigger cannot be rendered;
-        # refuse before the model loads instead of at the first sample
+    if cfg.shared_frozen:
+        # routed_parent / routed_shared_from: the shared branch is copied byte-exact from a file at every save
+        src_path = cfg.parent_path or cfg.shared_from_path
+        what = "routed_parent" if cfg.parent_path else "routed_shared_from"
         if getattr(args, "save_model_as", "safetensors") not in (None, "safetensors"):
-            refuse("routed_parent saves .safetensors only (save_model_as=safetensors)",
-                   "routed_parent 는 .safetensors 로만 저장합니다(save_model_as=safetensors)")
+            refuse(f"{what} saves .safetensors only (save_model_as=safetensors)",
+                   f"{what} 는 .safetensors 로만 저장합니다(save_model_as=safetensors)")
         if getattr(args, "full_bf16", False):
-            refuse("--full_bf16 rounds the frozen parent shared branch to bf16 (it must stay exactly the parent's)",
-                   "--full_bf16 은 얼린 부모 공통을 bf16 으로 반올림합니다(부모 값 그대로여야 함)")
+            refuse(f"--full_bf16 rounds the frozen shared branch from {what} to bf16 (it must stay exactly the file's)",
+                   f"--full_bf16 은 {what} 에서 온 얼린 공통을 bf16 으로 반올림합니다(파일 값 그대로여야 함)")
         if getattr(args, "full_fp16", False):
             from safetensors import safe_open
 
-            with safe_open(cfg.parent_path, framework="pt", device="cpu") as f:
-                not_f16 = [k for k in f.keys() if ".shared." in k and f.get_slice(k).get_dtype() != "F16"]
+            with safe_open(src_path, framework="pt", device="cpu") as f:
+                if cfg.parent_path:
+                    not_f16 = [k for k in f.keys() if ".shared." in k and f.get_slice(k).get_dtype() != "F16"]
+                else:  # plain LoKr: every factor and alpha is the shared branch (dora_scale stays fp32)
+                    not_f16 = [k for k in f.keys() if not k.endswith(".dora_scale") and f.get_slice(k).get_dtype() != "F16"]
             if not_f16:
-                refuse(f"--full_fp16 would round the parent's shared branch, saved in another precision ({not_f16[0]})",
-                       f"--full_fp16 이 fp16 이 아닌 부모 공통({not_f16[0]})을 반올림합니다")
+                refuse(f"--full_fp16 would round the shared branch of {what}, saved in another precision ({not_f16[0]})",
+                       f"--full_fp16 이 fp16 이 아닌 {what} 공통({not_f16[0]})을 반올림합니다")
         out_dir = getattr(args, "output_dir", None)
         if out_dir:
             import re
 
             from library import train_util as tu
 
-            same_dir = os.path.normcase(os.path.realpath(os.path.dirname(cfg.parent_path))) == \
+            same_dir = os.path.normcase(os.path.realpath(os.path.dirname(src_path))) == \
                 os.path.normcase(os.path.realpath(out_dir))
-            name = os.path.basename(cfg.parent_path)
+            name = os.path.basename(src_path)
             stems = {getattr(args, "output_name", None) or tu.DEFAULT_LAST_OUTPUT_NAME,
                      getattr(args, "output_name", None) or tu.DEFAULT_EPOCH_NAME,
                      getattr(args, "output_name", None) or tu.DEFAULT_STEP_NAME}
             pattern = r"^(?:%s)(?:-\d{6}|-step\d{8})?\.safetensors$" % "|".join(re.escape(s) for s in stems)
             if same_dir and re.match(pattern, name, flags=re.IGNORECASE):
-                refuse(f"routed_parent {cfg.parent_path} has a name this run saves or removes in {out_dir};"
+                refuse(f"{what} {src_path} has a name this run saves or removes in {out_dir};"
                        " use another output_name or output_dir",
-                       f"부모 파일 {cfg.parent_path} 이 이번 학습이 저장·삭제하는 이름과 같습니다."
+                       f"{what} 파일 {src_path} 이 이번 학습이 저장·삭제하는 이름과 같습니다."
                        " output_name 이나 output_dir 을 바꾸세요")
+    if int(getattr(cfg, "frozen_experts", 0) or 0):
+        # routed_parent: the parent experts are not loaded, so a sample prompt with their trigger cannot be rendered;
+        # refuse before the model loads instead of at the first sample
         prompts_file = getattr(args, "sample_prompts", None)
         if prompts_file and os.path.isfile(prompts_file):
             from library import routed_lokr_append, train_util

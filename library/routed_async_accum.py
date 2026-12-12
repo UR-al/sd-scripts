@@ -80,7 +80,11 @@ def compile_variants(counts: Mapping[int, rgs.RouteCount], cfg: Any) -> int:
     """Upper bound on distinct single-route Block graph variants per token band under --anima_block_compile.
     When shared auto-freezes mid-run, dynamo traces Phase 1 (trainable shared + optional boost) and Phase 2 (frozen
     shared, where boost windows reuse the base frozen-shared graph)."""
-    if int(getattr(cfg, "frozen_experts", 0) or 0) > 0:
+    if (
+        bool(getattr(cfg, "shared_frozen", False))
+        or bool(getattr(cfg, "shared_from_path", ""))
+        or int(getattr(cfg, "frozen_experts", 0) or 0) > 0
+    ):
         return len(counts)
     boost_variants = sum(1 for c in counts.values() if c.boost)
     phase1 = len(counts) + boost_variants
@@ -229,6 +233,9 @@ def summary_lines(counts: Mapping[int, rgs.RouteCount], cfg: Any, grad_accum_bas
     if int(getattr(cfg, "frozen_experts", 0) or 0) > 0:
         freeze_desc_en = "frozen from start (routed_parent)"
         freeze_desc_ko = "시작부터 동결(routed_parent)"
+    elif getattr(cfg, "shared_from_path", ""):
+        freeze_desc_en = "frozen from start (routed_shared_from)"
+        freeze_desc_ko = "시작부터 동결(routed_shared_from)"
     elif int(getattr(cfg, "shared_freeze_epoch", 0) or 0) > 0:
         freeze_desc_en = f"after epoch {cfg.shared_freeze_epoch} (+0 B VRAM)"
         freeze_desc_ko = f"{cfg.shared_freeze_epoch}에폭 완료 후 동결(추가 VRAM 0B)"
@@ -424,7 +431,12 @@ class RoutedAsyncSampler(torch.utils.data.Sampler):
         self.ratio = getattr(cfg, "expert_ratio", None)
         self.cap = rgs.effective_expert_cap(cfg, self.group)
         self.trainable = tuple(cfg.trainable_experts)
-        self.shared_frozen = bool(shared_frozen) or int(getattr(cfg, "frozen_experts", 0) or 0) > 0
+        self.shared_frozen = (
+            bool(shared_frozen)
+            or bool(getattr(cfg, "shared_frozen", False))
+            or bool(getattr(cfg, "shared_from_path", ""))
+            or int(getattr(cfg, "frozen_experts", 0) or 0) > 0
+        )
         if epoch_value is not None and hasattr(dataset_group, "attach_epoch_value"):
             dataset_group.attach_epoch_value(epoch_value)
         self._shadow = rgs._ShadowLayout(dataset_group)
@@ -447,7 +459,12 @@ class RoutedAsyncSampler(torch.utils.data.Sampler):
         return self._len
 
     def set_shared_frozen(self, frozen: bool) -> None:
-        self.shared_frozen = bool(frozen) or int(getattr(self.cfg, "frozen_experts", 0) or 0) > 0
+        self.shared_frozen = (
+            bool(frozen)
+            or bool(getattr(self.cfg, "shared_frozen", False))
+            or bool(getattr(self.cfg, "shared_from_path", ""))
+            or int(getattr(self.cfg, "frozen_experts", 0) or 0) > 0
+        )
 
     def plan_windows(self, epoch: int) -> List[rgs.Window]:
         self._shadow.set_current_epoch(int(epoch))

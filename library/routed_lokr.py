@@ -120,7 +120,7 @@ class RoutedLokrConfig:
     axis: str = "era"
     artist: str = ""
     strip_trigger: bool = True
-    unmatched_policy: str = "error"  # "error" or "shared_only"
+    unmatched_policy: str = "error"  # "error", "shared_only" or "skip" (drop trigger-less images at dataset load)
     separator: str = "|||"
     shared_factor: int = 4
     shared_full_matrix: bool = True
@@ -144,6 +144,9 @@ class RoutedLokrConfig:
     # and frozen; only the new experts frozen_experts..K-1 train.
     parent_path: str = ""
     frozen_experts: int = 0
+    # shared from a plain LoKr (routed_shared_from=<LyCORIS LoKr+DoRA file>, library/routed_lokr_shared_from.py): the
+    # file's LoKr factors and dora_scale are the shared branch and m_S, frozen; every expert trains.
+    shared_from_path: str = ""
     # routed_group_steps (library/routed_group_steps.py): every optimizer step is gradient_accumulation_steps
     # micro-batches of one route; routed_expert_ratio (needs it): one weight per trainable expert, the extra
     # "boost" windows train that expert only (shared branch and dora_scale get no gradient)
@@ -177,6 +180,11 @@ class RoutedLokrConfig:
     def is_frozen_expert(self, expert_id: int) -> bool:
         return 0 <= int(expert_id) < int(self.frozen_experts)
 
+    @property
+    def shared_frozen(self) -> bool:
+        """The shared branch and m_S are loaded from a file and frozen (routed_parent or routed_shared_from)."""
+        return bool(self.parent_path or self.shared_from_path)
+
 
 _UNSUPPORTED_TRUE = (
     "bypass_mode", "use_scalar", "use_tucker", "use_cp", "use_conv_cp", "unbalanced_factorization",
@@ -207,6 +215,13 @@ def parse_config(kw: dict) -> RoutedLokrConfig:
     parent_path = str(kw.get("routed_parent", "") or "").strip().strip("'\"")
     if parent_path.lower() == "none":
         parent_path = ""
+    shared_from = str(kw.get("routed_shared_from", "") or "").strip().strip("'\"")
+    if shared_from.lower() == "none":
+        shared_from = ""
+    if parent_path and shared_from:
+        raise _err("routed_shared_from and routed_parent cannot be combined (routed_parent already brings its own shared"
+                   " branch)",
+                   "routed_shared_from 와 routed_parent 는 함께 쓸 수 없습니다(routed_parent 가 이미 공통 가지를 가져옴)")
 
     triggers = _csv_tuple(kw.get("routed_triggers", kw.get("triggers")), "routed_triggers")
     if parent_path:
@@ -245,9 +260,9 @@ def parse_config(kw: dict) -> RoutedLokrConfig:
 
     strip_trigger = _bool(kw, "routed_strip_trigger", True)
     unmatched = str(kw.get("routed_unmatched", kw.get("unmatched_policy", "error")) or "error").strip().lower()
-    if unmatched not in ("error", "shared_only"):
-        raise _err(f"routed_unmatched={unmatched!r}: use 'error' or 'shared_only'",
-                   f"routed_unmatched={unmatched!r}: 'error' 또는 'shared_only' 만 쓸 수 있습니다")
+    if unmatched not in ("error", "shared_only", "skip"):
+        raise _err(f"routed_unmatched={unmatched!r}: use 'error', 'shared_only' or 'skip'",
+                   f"routed_unmatched={unmatched!r}: 'error', 'shared_only', 'skip' 만 쓸 수 있습니다")
     separator = str(kw.get("routed_separator", "|||"))
 
     base_factor = _int(kw, "factor", 4)
@@ -351,10 +366,12 @@ def parse_config(kw: dict) -> RoutedLokrConfig:
             "specify at most one of routed_shared_freeze_steps and routed_shared_freeze_epoch",
             "routed_shared_freeze_steps 와 routed_shared_freeze_epoch 는 둘 중 하나만 지정할 수 있습니다",
         )
-    if (shared_freeze_steps > 0 or shared_freeze_epoch > 0) and parent_path:
+    if (shared_freeze_steps > 0 or shared_freeze_epoch > 0) and (parent_path or shared_from):
         raise _err(
-            "routed_shared_freeze_steps/epoch cannot be used with routed_parent (the parent's shared branch is already frozen)",
-            "routed_shared_freeze_steps/epoch 는 routed_parent 와 함께 쓸 수 없습니다(부모 공통 브랜치가 이미 동결 상태입니다)",
+            "routed_shared_freeze_steps/epoch cannot be used with routed_parent or routed_shared_from"
+            " (the shared branch is already frozen)",
+            "routed_shared_freeze_steps/epoch 는 routed_parent / routed_shared_from 과 함께 쓸 수 없습니다"
+            "(공통 브랜치가 이미 동결 상태입니다)",
         )
 
     local_warmup_steps = _int(kw, "routed_local_warmup_steps", 0) or 0
@@ -511,6 +528,10 @@ def parse_config(kw: dict) -> RoutedLokrConfig:
         if values["artist"] and values["artist"] in values["triggers"]:
             raise _err(f"routed_artist={values['artist']!r} cannot also be one of routed_triggers",
                        f"공통 작가 토큰({values['artist']!r})은 라우팅 트리거와 겹칠 수 없습니다")
+    if shared_from:
+        from library import routed_lokr_shared_from
+
+        values = routed_lokr_shared_from.merge_shared_from_config(kw, values, shared_from)
     if expert_ratio is not None:
         trainable = list(values["triggers"][int(values.get("frozen_experts", 0) or 0):])
         if len(expert_ratio) != len(trainable):
@@ -629,7 +650,7 @@ def parse_caption_trigger(
             f"{path}: {sep!r} 앞에 라우팅 트리거가 2개 이상({found}) 매칭됐습니다",
         )
     if len(matched) == 0:
-        can_unmatch = (cfg.unmatched_policy == "shared_only") if allow_unmatched is None else bool(allow_unmatched)
+        can_unmatch = (cfg.unmatched_policy in ("shared_only", "skip")) if allow_unmatched is None else bool(allow_unmatched)
         if can_unmatch:
             return -1, text
         raise _err(
@@ -663,13 +684,20 @@ def resolve_dataset_route_triggers(dataset_group: Any, cfg: RoutedLokrConfig) ->
     counts: Counter = Counter()
     errors: List[str] = []
     seen_infos: set = set()
+    skip = cfg.unmatched_policy == "skip"
+    skipped_infos: set = set()
+    skipped_rows = 0  # with repeats
+    drops: List[Tuple[Any, Any, List[Any]]] = []  # (dataset, its image source, image keys without a trigger)
 
     for ds in datasets:
         src = getattr(ds, "dreambooth_dataset_delegate", None) or ds
         image_data = getattr(src, "image_data", None) or {}
         image_to_subset = getattr(src, "image_to_subset", None) or {}
+        drop_keys: List[Any] = []
         for image_key, info in image_data.items():
             if id(info) in seen_infos:
+                if id(info) in skipped_infos:
+                    drop_keys.append(image_key)
                 continue
             seen_infos.add(id(info))
             subset = image_to_subset.get(image_key)
@@ -698,6 +726,12 @@ def resolve_dataset_route_triggers(dataset_group: Any, cfg: RoutedLokrConfig) ->
                         f"(이번 학습은 {list(cfg.triggers[cfg.frozen_experts:])} 만). 이 그림을 데이터셋에서 빼세요",
                     )))
                 continue
+            if expert_id < 0 and skip:
+                # routed_unmatched=skip: the image leaves the dataset below (no route, nothing trains on it)
+                skipped_infos.add(id(info))
+                skipped_rows += int(getattr(info, "num_repeats", 1) or 1)
+                drop_keys.append(image_key)
+                continue
 
             info.route_expert_id = expert_id
             if cfg.strip_trigger and stripped != info.caption:
@@ -709,6 +743,8 @@ def resolve_dataset_route_triggers(dataset_group: Any, cfg: RoutedLokrConfig) ->
                     info.caption_variants = None
             key_name = cfg.triggers[expert_id] if expert_id >= 0 else "shared_only"
             counts[key_name] += 1
+        if drop_keys:
+            drops.append((ds, src, drop_keys))
 
     if errors:
         joined = "\n  ".join(errors)
@@ -717,11 +753,62 @@ def resolve_dataset_route_triggers(dataset_group: Any, cfg: RoutedLokrConfig) ->
     summary = {tr: int(counts.get(tr, 0)) for tr in cfg.triggers}
     if counts.get("shared_only"):
         summary["shared_only"] = int(counts["shared_only"])
+    if skipped_infos:
+        _drop_unmatched_rows(dataset_group, drops)
+        summary["skipped"] = len(skipped_infos)
+        logger.info(
+            f"routed-lokr: routed_unmatched=skip - {len(skipped_infos)} images ({skipped_rows} rows with repeats) without"
+            f" a routing trigger were removed from the dataset (buckets rebuilt) / 라우팅 트리거가 없는 그림"
+            f" {len(skipped_infos)}개(반복 포함 {skipped_rows}행)를 데이터셋에서 뺐습니다(버킷 다시 만듦)"
+        )
     logger.info(
-        f"routed-lokr: resolved triggers on {sum(summary.values())} images: {summary}"
+        f"routed-lokr: resolved triggers on {sum(v for k, v in summary.items() if k != 'skipped')} images: {summary}"
         f" (strip_trigger={cfg.strip_trigger})"
     )
     return summary
+
+
+def _drop_unmatched_rows(dataset_group: Any, drops: Sequence[Tuple[Any, Any, List[Any]]]) -> None:
+    """routed_unmatched=skip: remove the rows from each dataset (image counts, subset counts), rebuild the buckets of
+    datasets that already built them, and refresh the dataset group's index."""
+    for ds, src, keys in drops:
+        image_data = src.image_data
+        image_to_subset = getattr(src, "image_to_subset", None)
+        for key in keys:
+            info = image_data.pop(key, None)
+            if info is None:
+                continue
+            subset = image_to_subset.pop(key, None) if isinstance(image_to_subset, dict) else None
+            repeats = int(getattr(info, "num_repeats", 1) or 1)
+            attr = ("num_reg_images" if getattr(info, "is_reg", False)
+                    else "num_val_images" if getattr(info, "is_val", False) else "num_train_images")
+            if isinstance(getattr(src, attr, None), int):
+                setattr(src, attr, max(0, getattr(src, attr) - repeats))
+            if subset is not None and isinstance(getattr(subset, "img_count", None), int):
+                subset.img_count = max(0, subset.img_count - 1)
+        if not image_data:
+            raise _err("routed_unmatched=skip removed every image of a dataset (no caption has a routing trigger)",
+                       "routed_unmatched=skip 으로 데이터셋의 모든 그림이 빠졌습니다(라우팅 트리거가 있는 캡션이 없음)")
+        if hasattr(src, "buckets_indices") and hasattr(ds, "make_buckets"):
+            manager = getattr(src, "bucket_manager", None)
+            if manager is not None:  # make_buckets reuses an existing manager and appends to its bucket lists
+                for bucket in manager.buckets:
+                    bucket.clear()
+            ds.make_buckets()
+        if ds is not src:
+            for attr in ("num_train_images", "num_reg_images", "num_val_images"):
+                if hasattr(src, attr):
+                    setattr(ds, attr, getattr(src, attr))
+    group_datasets = getattr(dataset_group, "datasets", None)
+    if group_datasets and hasattr(dataset_group, "cumulative_sizes"):
+        dataset_group.cumulative_sizes = torch.utils.data.ConcatDataset.cumsum(group_datasets)
+        if hasattr(dataset_group, "image_data"):
+            dataset_group.image_data = {}
+            for d in group_datasets:
+                dataset_group.image_data.update(d.image_data)
+        for attr in ("num_train_images", "num_reg_images", "num_val_images"):
+            if hasattr(dataset_group, attr):
+                setattr(dataset_group, attr, sum(int(getattr(d, attr, 0) or 0) for d in group_datasets))
 
 
 # ======================================================================================================================
