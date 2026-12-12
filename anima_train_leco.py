@@ -24,7 +24,9 @@ from library.anima_leco_train_util import (
     predict_velocity_cfg_anima,
     repeat_prompt_embeds,
 )
-from library.leco_train_util import PromptEmbedsCache, build_network_kwargs, normalize_resolution
+from library.leco_train_util import (
+    PromptEmbedsCache, backward_and_step, build_network_kwargs, evaluation_weights, normalize_resolution,
+)
 from library.utils import add_logging_arguments, setup_logging
 
 setup_logging()
@@ -492,8 +494,6 @@ def main():
 
     while global_step < args.max_train_steps:
         with accelerator.accumulate(network):
-            optimizer.zero_grad(set_to_none=True)
-
             network_multiplier = accelerator.unwrap_model(network)
             pair = ileco_pairs[torch.randint(0, len(ileco_pairs), (1,)).item()]
             height, width = get_pair_resolution(pair)
@@ -542,13 +542,7 @@ def main():
                 loss = torch.nn.functional.mse_loss(model_pred.float(), target.float(), reduction="none")
                 loss = loss.mean(dim=(1, 2, 3)).mean() * args.ileco_loss_weight * pair["weight"]
 
-            accelerator.backward(loss)
-
-            if accelerator.sync_gradients and args.max_grad_norm != 0.0:
-                accelerator.clip_grad_norm_(network.parameters(), args.max_grad_norm)
-
-            optimizer.step()
-            lr_scheduler.step()
+            backward_and_step(accelerator, network, optimizer, lr_scheduler, loss, args.max_grad_norm)
 
         if accelerator.sync_gradients:
             global_step += 1
@@ -569,13 +563,13 @@ def main():
             progress_bar.set_postfix(loss=f"{logs['loss']:.4f}")
 
             if args.save_every_n_steps and global_step % args.save_every_n_steps == 0 and global_step < args.max_train_steps:
-                accelerator.wait_for_everyone()
-                if accelerator.is_main_process:
-                    save_ileco_weights(accelerator, network, args, save_dtype, ileco_pairs, global_step, last=False)
+                with evaluation_weights(accelerator, optimizer, args, last=False):
+                    if accelerator.is_main_process:
+                        save_ileco_weights(accelerator, network, args, save_dtype, ileco_pairs, global_step, last=False)
 
-    accelerator.wait_for_everyone()
-    if accelerator.is_main_process:
-        save_ileco_weights(accelerator, network, args, save_dtype, ileco_pairs, global_step, last=True)
+    with evaluation_weights(accelerator, optimizer, args, last=True):
+        if accelerator.is_main_process:
+            save_ileco_weights(accelerator, network, args, save_dtype, ileco_pairs, global_step, last=True)
 
     accelerator.end_training()
 

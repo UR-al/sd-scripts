@@ -14,6 +14,9 @@ init_ipex()
 from library import custom_train_functions, strategy_sd, train_util
 from library.custom_train_functions import apply_snr_weight, prepare_scheduler_for_custom_training
 from library.leco_train_util import (
+    backward_and_step,
+    evaluation_weights,
+    parse_leco_args,
     PromptEmbedsCache,
     apply_noise_offset,
     build_network_kwargs,
@@ -52,7 +55,7 @@ def setup_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--no_metadata", action="store_true", help="do not save metadata in output model / メタデータを保存しない")
 
-    parser.add_argument("--prompts_file", type=str, required=True, help="LECO prompt toml / LECO用のprompt toml")
+    parser.add_argument("--prompts_file", type=str, help="LECO prompt TOML (required via CLI or config file)")
     parser.add_argument(
         "--max_denoising_steps",
         type=int,
@@ -96,8 +99,7 @@ def setup_parser() -> argparse.ArgumentParser:
 
 def main():
     parser = setup_parser()
-    args = parser.parse_args()
-    args = train_util.read_config_from_file(args, parser)
+    args = parse_leco_args(parser)
     train_util.verify_training_args(args)
 
     if args.output_dir is None:
@@ -206,8 +208,6 @@ def main():
 
     while global_step < args.max_train_steps:
         with accelerator.accumulate(network):
-            optimizer.zero_grad(set_to_none=True)
-
             setting = prompt_settings[torch.randint(0, len(prompt_settings), (1,)).item()]
             noise_scheduler.set_timesteps(args.max_denoising_steps, device=accelerator.device)
 
@@ -281,13 +281,7 @@ def main():
                     loss = apply_snr_weight(loss, timesteps, noise_scheduler, args.min_snr_gamma, args.v_parameterization, soft=args.min_snr_gamma_soft)
                 loss = loss.mean() * setting.weight
 
-            accelerator.backward(loss)
-
-            if accelerator.sync_gradients and args.max_grad_norm != 0.0:
-                accelerator.clip_grad_norm_(network.parameters(), args.max_grad_norm)
-
-            optimizer.step()
-            lr_scheduler.step()
+            backward_and_step(accelerator, network, optimizer, lr_scheduler, loss, args.max_grad_norm)
 
         if accelerator.sync_gradients:
             global_step += 1
@@ -306,13 +300,13 @@ def main():
             progress_bar.set_postfix_str(f"{rate_tracker.display_rate}, " + ", ".join(f"{k}={v}" for k, v in logs.items()))
 
             if args.save_every_n_steps and global_step % args.save_every_n_steps == 0 and global_step < args.max_train_steps:
-                accelerator.wait_for_everyone()
-                if accelerator.is_main_process:
-                    save_weights(accelerator, network, args, save_dtype, prompt_settings, global_step, last=False)
+                with evaluation_weights(accelerator, optimizer, args, last=False):
+                    if accelerator.is_main_process:
+                        save_weights(accelerator, network, args, save_dtype, prompt_settings, global_step, last=False)
 
-    accelerator.wait_for_everyone()
-    if accelerator.is_main_process:
-        save_weights(accelerator, network, args, save_dtype, prompt_settings, global_step, last=True)
+    with evaluation_weights(accelerator, optimizer, args, last=True):
+        if accelerator.is_main_process:
+            save_weights(accelerator, network, args, save_dtype, prompt_settings, global_step, last=True)
 
     accelerator.end_training()
 

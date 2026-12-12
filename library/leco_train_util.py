@@ -2,6 +2,7 @@ import argparse
 import json
 import math
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
@@ -15,6 +16,37 @@ from library import train_util
 import logging
 
 logger = logging.getLogger(__name__)
+
+
+def parse_leco_args(parser: argparse.ArgumentParser) -> argparse.Namespace:
+    # Allow the prompt path in the settings file. Explicit CLI arguments still take priority.
+    args = train_util.read_config_from_file(parser.parse_args(), parser)
+    if not args.prompts_file or not args.prompts_file.strip():
+        parser.error("--prompts_file is required on the command line or in the training TOML")
+    return args
+
+
+def backward_and_step(accelerator, network, optimizer, lr_scheduler, loss, max_grad_norm):
+    """Run inside accelerator.accumulate. Accelerate gates both step and zero_grad on synchronization."""
+    accelerator.backward(loss)
+    if accelerator.sync_gradients and max_grad_norm != 0.0:
+        accelerator.clip_grad_norm_(network.parameters(), max_grad_norm)
+    train_util.step_optimizer(optimizer, accelerator, loss)
+    lr_scheduler.step()
+    # Clearing at the beginning of a sync microbatch would discard the earlier gradients.
+    optimizer.zero_grad(set_to_none=True)
+
+
+@contextmanager
+def evaluation_weights(accelerator, optimizer, args, *, last):
+    train, evaluate = train_util.get_optimizer_train_eval_fn(optimizer, args)
+    accelerator.wait_for_everyone()
+    evaluate()
+    try:
+        yield
+    finally:
+        if not last:
+            train()
 
 
 def build_network_kwargs(args: argparse.Namespace) -> Dict[str, str]:
