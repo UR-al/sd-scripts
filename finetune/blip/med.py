@@ -17,7 +17,6 @@ from typing import Optional, Tuple
 import torch
 from torch import Tensor, device, dtype, nn
 import torch.utils.checkpoint
-from torch import nn
 from torch.nn import CrossEntropyLoss
 import torch.nn.functional as F
 
@@ -408,6 +407,9 @@ class BertEncoder(nn.Module):
         all_self_attentions = () if output_attentions else None
         all_cross_attentions = () if output_attentions and self.config.add_cross_attention else None
 
+        if self.gradient_checkpointing and self.training and use_cache:
+            logger.warning("Disabling use_cache during gradient checkpointing")
+            use_cache = False
         next_decoder_cache = () if use_cache else None
                
         for i in range(self.config.num_hidden_layers):
@@ -420,26 +422,17 @@ class BertEncoder(nn.Module):
 
             if self.gradient_checkpointing and self.training:
 
-                if use_cache:
-                    logger.warn(
-                        "`use_cache=True` is incompatible with gradient checkpointing. Setting `use_cache=False`..."
-                    )
-                    use_cache = False
-
-                def create_custom_forward(module):
-                    def custom_forward(*inputs):
-                        return module(*inputs, past_key_value, output_attentions)
-
-                    return custom_forward
-
                 layer_outputs = torch.utils.checkpoint.checkpoint(
-                    create_custom_forward(layer_module),
+                    layer_module,
                     hidden_states,
                     attention_mask,
                     layer_head_mask,
                     encoder_hidden_states,
                     encoder_attention_mask,
+                    past_key_value,
+                    output_attentions,
                     mode=mode,
+                    use_reentrant=False,
                 )
             else:
                 layer_outputs = layer_module(
