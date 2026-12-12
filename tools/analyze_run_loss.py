@@ -17,6 +17,7 @@ Usage:
 
 import argparse
 import json
+import math
 import os
 import sys
 from collections import defaultdict
@@ -25,29 +26,39 @@ from typing import Optional
 LOSS_FILE = "loss.jsonl"
 
 
-def load_runs(path: str) -> dict[str, list[dict]]:
+def load_runs(path: str, *, latest_only: bool = False) -> dict[str, list[dict]]:
     """Returns {run_id: rows} in the order of the file. Each run starts with a line which has `run_id` only."""
     if os.path.isdir(path):
         path = os.path.join(path, LOSS_FILE)
     runs: dict[str, list[dict]] = {}
     current: Optional[list[dict]] = None
-    with open(path, encoding="utf-8") as f:
+    # Decode each record independently. A writer may still be appending a
+    # multi-byte filename at EOF while the report is being generated.
+    with open(path, "rb") as f:
         for line in f:
             line = line.strip()
             if not line:
                 continue
             try:
-                row = json.loads(line)
+                row = json.loads(line.decode("utf-8"))
             except ValueError:
                 continue  # the last line may be incomplete if the training is running or was killed
+            if not isinstance(row, dict):
+                continue
             if "image" not in row:
-                if "run_id" in row:
+                if isinstance(row.get("run_id"), str):
+                    if latest_only and row["run_id"] not in runs:
+                        runs.clear()
                     current = runs.setdefault(row["run_id"], [])
+                continue
+            loss = row.get("loss")
+            if not isinstance(row["image"], str) or type(loss) not in (int, float) or not math.isfinite(loss):
+                continue
+            if any(row.get(key) is not None and (type(row[key]) not in (int, float) or not math.isfinite(row[key]))
+                   for key in ("epoch", "step", "timestep", "batch_size")):
                 continue
             if current is None:
                 current = runs.setdefault("(unknown)", [])
-            if row.get("loss") is None:
-                continue  # non-finite loss
             current.append(row)
     return runs
 
@@ -67,6 +78,8 @@ def slope(xs: list[float], ys: list[float]) -> Optional[float]:
 
 def add_residuals(rows: list[dict], num_bins: int) -> list[dict]:
     """Adds `bin` and `residual` to each row, and returns the table of the timestep bins."""
+    if num_bins < 1:
+        raise ValueError("num_bins must be positive")
     timesteps = [r["timestep"] for r in rows if r.get("timestep") is not None]
     t_min, t_max = (min(timesteps), max(timesteps)) if timesteps else (0.0, 0.0)
     width = (t_max - t_min) / num_bins if t_max > t_min else 0.0
@@ -238,21 +251,27 @@ def print_report(run_id: str, result: dict, top: int, min_count: int):
 def setup_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Summarize the per-sample loss log of --run_control (loss.jsonl)")
     parser.add_argument("path", type=str, help="run directory (<output_dir>/<output_name>_run) or loss.jsonl")
-    parser.add_argument("--run_id", type=str, default=None, help="run to analyze. default is the last run in the file")
-    parser.add_argument("--all_runs", action="store_true", help="analyze all runs in the file together, e.g. a resumed training")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--run_id", type=str, default=None, help="run to analyze. default is the last run in the file")
+    selection.add_argument("--all_runs", action="store_true", help="analyze all runs in the file together, e.g. a resumed training")
     parser.add_argument("--top", type=int, default=20, help="number of images to show in the highest / lowest lists")
     parser.add_argument(
         "--min_count", type=int, default=3, help="images which were trained less than this number of times are not listed"
     )
     parser.add_argument("--timestep_bins", type=int, default=10, help="number of timestep bins for the residual")
-    parser.add_argument("--json", action="store_true", help="print the full result (all images) as JSON")
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true", help="print the full result (all images) as JSON")
+    output.add_argument("--compact_json", action="store_true", help="JSON with highest and lowest images per --top and --min_count")
     return parser
 
 
 def main():
-    args = setup_parser().parse_args()
+    parser = setup_parser()
+    args = parser.parse_args()
+    if args.timestep_bins < 1 or args.top < 0 or args.min_count < 0:
+        parser.error("--timestep_bins must be positive and --top and --min_count cannot be negative")
 
-    runs = load_runs(args.path)
+    runs = load_runs(args.path, latest_only=not args.all_runs and args.run_id is None)
     if not runs:
         sys.exit(f"no run is found in {args.path}")
 
@@ -268,7 +287,11 @@ def main():
         sys.exit(f"no sample is recorded for the run {run_id}")
 
     result = analyze(rows, args.timestep_bins)
-    if args.json:
+    if args.compact_json:
+        images = [r for r in result.pop("by_image") if r["count"] >= args.min_count]
+        result.update(highest=images[:args.top], lowest=list(reversed(images[-args.top:])) if args.top else [])
+        print(json.dumps({"run_id": run_id, **result}, ensure_ascii=False))
+    elif args.json:
         print(json.dumps({"run_id": run_id, **result}, ensure_ascii=False, indent=2))
     else:
         print_report(run_id, result, args.top, args.min_count)

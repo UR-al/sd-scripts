@@ -123,3 +123,37 @@ def test_main_prints_report_and_json(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["analyze_run_loss.py", str(path), "--run_id", "missing"])
     with pytest.raises(SystemExit):
         analyze_run_loss.main()
+
+
+def test_torn_utf8_and_non_finite_samples_are_ignored(tmp_path):
+    path = tmp_path / "loss.jsonl"
+    write_log(path, [("run1", make_rows())])
+    with path.open("ab") as log:
+        log.write(b'null\n{"image":"a","loss":NaN}\n{"image":"b","loss":Infinity}\n')
+        log.write(b'{"image":"b","loss":"failed"}\n{"image":"\xe2\x82')
+    result = analyze_run_loss.load_runs(str(path))
+    assert len(result["run1"]) == 32
+
+
+def test_latest_and_compact_reports(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "loss.jsonl"
+    write_log(path, [("first", make_rows()[:1]), ("last", make_rows())])
+    assert list(analyze_run_loss.load_runs(str(path), latest_only=True)) == ["last"]
+    base = ["analyze_run_loss.py", str(path), "--compact_json", "--top", "1"]
+    monkeypatch.setattr(sys, "argv", base)
+    analyze_run_loss.main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["summary"]["samples"] == 32
+    assert "by_image" not in result
+    assert len(result["highest"]) == len(result["lowest"]) == 1
+    assert result["highest"][0]["image"].endswith("hard.png")
+    assert result["lowest"][0]["mean_residual"] < result["highest"][0]["mean_residual"]
+    monkeypatch.setattr(sys, "argv", base + ["--all_runs", "--min_count", "100"])
+    analyze_run_loss.main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["summary"]["samples"] == 33
+    assert result["highest"] == result["lowest"] == []
+    for bad in (["--timestep_bins", "0"], ["--top", "-4"], ["--run_id", "first", "--all_runs"]):
+        monkeypatch.setattr(sys, "argv", base + bad)
+        with pytest.raises(SystemExit):
+            analyze_run_loss.main()
