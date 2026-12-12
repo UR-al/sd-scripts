@@ -659,7 +659,7 @@ def train(args):
                             params_to_clip.extend(m.parameters())
                         accelerator.clip_grad_norm_(params_to_clip, args.max_grad_norm)
 
-                    optimizer.step()
+                    train_util.step_optimizer(optimizer, accelerator, loss)
                     lr_scheduler.step()
                     optimizer.zero_grad(set_to_none=True)
                 else:

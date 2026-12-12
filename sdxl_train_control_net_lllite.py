@@ -346,6 +346,7 @@ def train(args):
 
     # resumeする
     train_util.resume_from_local_or_hf_if_specified(accelerator, args)
+    output_mode = train_util.OptimizerOutputMode(optimizer, args)
 
     # epoch数を計算する
     num_update_steps_per_epoch = math.ceil(len(train_dataloader) / args.gradient_accumulation_steps)
@@ -426,6 +427,7 @@ def train(args):
         current_epoch.value = epoch + 1
 
         for step, batch in enumerate(train_dataloader):
+            output_mode.train()
             current_step.value = global_step
             with accelerator.accumulate(unet):
                 with torch.no_grad():
@@ -525,7 +527,7 @@ def train(args):
                     params_to_clip = accelerator.unwrap_model(unet).get_trainable_params()
                     accelerator.clip_grad_norm_(params_to_clip, args.max_grad_norm)
 
-                optimizer.step()
+                train_util.step_optimizer(optimizer, accelerator, loss)
                 lr_scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
 
@@ -534,6 +536,7 @@ def train(args):
                 rate_tracker.tick()
                 progress_bar.update(1)
                 global_step += 1
+                output_mode.for_output(global_step)
 
                 # sdxl_train_util.sample_images(accelerator, args, None, global_step, accelerator.device, vae, tokenizer, text_encoder, unet)
 
@@ -569,6 +572,7 @@ def train(args):
             accelerator.log(logs, step=epoch + 1)
 
         accelerator.wait_for_everyone()
+        output_mode.for_output(global_step, epoch=epoch + 1)
 
         # 指定エポックごとにモデルを保存
         if args.save_every_n_epochs is not None:
@@ -592,6 +596,7 @@ def train(args):
     if is_main_process:
         unet = accelerator.unwrap_model(unet)
 
+    output_mode.for_output(global_step, final=True)
     accelerator.end_training()
 
     if is_main_process and (args.save_state or args.save_state_on_train_end):

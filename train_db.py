@@ -246,7 +246,7 @@ def train(args):
 
     # acceleratorがなんかよろしくやってくれるらしい
     if args.deepspeed:
-        if args.train_text_encoder:
+        if train_text_encoder:
             ds_model = deepspeed_utils.prepare_deepspeed_model(args, unet=unet, text_encoder=text_encoder)
         else:
             ds_model = deepspeed_utils.prepare_deepspeed_model(args, unet=unet)
@@ -274,6 +274,7 @@ def train(args):
 
     # resumeする
     train_util.resume_from_local_or_hf_if_specified(accelerator, args)
+    output_mode = train_util.OptimizerOutputMode(optimizer, args)
 
     # epoch数を計算する
     num_update_steps_per_epoch = math.ceil(len(train_dataloader) / args.gradient_accumulation_steps)
@@ -320,6 +321,7 @@ def train(args):
         )
 
     # For --sample_at_first
+    output_mode.for_output(0)
     train_util.sample_images(
         accelerator, args, 0, global_step, accelerator.device, vae, tokenize_strategy.tokenizer, text_encoder, unet
     )
@@ -340,6 +342,7 @@ def train(args):
             text_encoder.train()
 
         for step, batch in enumerate(train_dataloader):
+            output_mode.train()
             current_step.value = global_step
             # 指定したステップ数でText Encoderの学習を止める
             if global_step == args.stop_text_encoder_training:
@@ -432,7 +435,7 @@ def train(args):
                         params_to_clip = unet.parameters()
                     accelerator.clip_grad_norm_(params_to_clip, args.max_grad_norm)
 
-                optimizer.step()
+                train_util.step_optimizer(optimizer, accelerator, loss)
                 lr_scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
 
@@ -441,6 +444,7 @@ def train(args):
                 rate_tracker.tick()
                 progress_bar.update(1)
                 global_step += 1
+                output_mode.for_output(global_step)
 
                 train_util.sample_images(
                     accelerator, args, None, global_step, accelerator.device, vae, tokenize_strategy.tokenizer, text_encoder, unet
@@ -485,6 +489,7 @@ def train(args):
             accelerator.log(logs, step=epoch + 1)
 
         accelerator.wait_for_everyone()
+        output_mode.for_output(global_step, epoch=epoch + 1)
 
         if args.save_every_n_epochs is not None:
             if accelerator.is_main_process:
@@ -510,6 +515,7 @@ def train(args):
             accelerator, args, epoch + 1, global_step, accelerator.device, vae, tokenize_strategy.tokenizer, text_encoder, unet
         )
 
+    output_mode.for_output(global_step, final=True)
     is_main_process = accelerator.is_main_process
     if is_main_process:
         unet = accelerator.unwrap_model(unet)
