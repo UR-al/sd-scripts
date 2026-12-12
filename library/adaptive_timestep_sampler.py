@@ -376,7 +376,9 @@ class AdaptiveTimestepManager:
         with torch.no_grad():
             a, b = self.sampler_network(x_0_latent)
 
-        # Sample from Beta distribution
+        # CPU Dirichlet sampling (used by Beta) has no fp16/bf16 kernel.
+        if a.device.type == "cpu" and a.dtype in (torch.bfloat16, torch.float16):
+            a, b = a.float(), b.float()
         beta_dist = torch.distributions.Beta(a, b)
         t_continuous = beta_dist.sample()  # shape (B,), values in (0, 1)
 
@@ -720,10 +722,8 @@ class AdaptiveTimestepManager:
         use_fp32 = self.fp32_eval or self._compute_loss_fn is not None
         reduce_dims = list(range(1, x_0_latent.ndim))  # spatial dims for per-sample loss
 
-        logger.debug(
-            f"Adaptive sampler batch eval start: B={B}, |S|={S} timesteps "
-            f"{selected_indices.tolist()}"
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug("Adaptive sampler batch eval start: B=%s, |S|=%s timesteps %s", B, S, selected_indices.tolist())
         batch_t0 = time.time()
 
         # Accumulate losses from each timestep separately (one batch-B forward per timestep)
@@ -832,14 +832,17 @@ class AdaptiveTimestepManager:
         # Forward pass to get current (a, b) with gradients
         a, b = self.sampler_network(x_0_latent)
 
-        # Sample from the current Beta distribution (with gradients)
+        # Low precision rounds 1 - 1e-6 back to 1. Keep log_prob and entropy
+        # finite at the action boundaries while retaining the parameter dtype.
+        if a.dtype in (torch.float16, torch.bfloat16):
+            a, b = a.float(), b.float()
         beta_dist = torch.distributions.Beta(a, b)
 
         # Use the cached sampled t (the action actually taken in the training step)
         # This is the correct REINFORCE estimator: gradient of log_prob evaluated
         # at the action that was sampled, per Eq. 13 of the paper.
         if self._cached_t_continuous is not None:
-            t_continuous = self._cached_t_continuous
+            t_continuous = self._cached_t_continuous.to(a.dtype)
         else:
             t_continuous = a / (a + b)  # fallback to mean
 
@@ -872,13 +875,14 @@ class AdaptiveTimestepManager:
         total_loss.backward()
         self.optimizer.step()
 
-        logger.debug(
-            f"Sampler update: delta={delta_val:.6f}, baseline={self._reward_baseline:.6f}, "
-            f"advantage={advantage.mean().item():.6f}, "
-            f"policy_loss={policy_loss.item():.6f}, "
-            f"entropy={entropy.item():.6f}, "
-            f"a_mean={a.mean().item():.3f}, b_mean={b.mean().item():.3f}"
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                f"Sampler update: delta={delta_val:.6f}, baseline={self._reward_baseline:.6f}, "
+                f"advantage={advantage.mean().item():.6f}, "
+                f"policy_loss={policy_loss.item():.6f}, "
+                f"entropy={entropy.item():.6f}, "
+                f"a_mean={a.mean().item():.3f}, b_mean={b.mean().item():.3f}"
+            )
 
     def state_dict(self) -> Dict:
         """Save sampler state for checkpointing.

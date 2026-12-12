@@ -179,6 +179,24 @@ class TestFeatureSelection:
 # Tests: AdaptiveTimestepManager
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_cpu_low_precision_beta_update_is_finite(dtype, noise_scheduler):
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(421)
+        manager = AdaptiveTimestepManager(
+            noise_scheduler=noise_scheduler, device=torch.device("cpu"), dtype=dtype,
+            hidden_channels=8, min_timestep=12, max_timestep=987,
+        )
+        x = torch.randn(3, 4, 8, 8).to(dtype)
+        steps = manager.sample_timesteps(x, 1000)
+        assert torch.all((12 <= steps) & (steps < 987))
+        manager._cached_t_continuous = torch.tensor([0.0, 0.5, 1.0], dtype=dtype)
+        manager.update_sampler(torch.tensor(0.5), x)
+        params = list(manager.sampler_network.parameters())
+        assert all(p.dtype == dtype and torch.isfinite(p).all() for p in params)
+        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in params)
+
+
 class TestAdaptiveTimestepManager:
 
     def test_initialization(self, adaptive_manager):
