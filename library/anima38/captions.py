@@ -51,7 +51,11 @@ def _first_wildcard_options(caption: str) -> str:
 
 def canonical_caption(dataset: Any, subset: Any, caption: str) -> str:
     """BaseDataset.process_caption without randomness (same steps, same order, same joins)."""
-    if subset.enable_wildcard:  # one line per candidate: the first, chosen before prefix/suffix (process_caption picks one)
+    if getattr(subset, "enable_multiline_caption", False):
+        from library.train_util import split_caption_candidates
+
+        caption = split_caption_candidates(caption, subset.multiline_caption_separator)[0]
+    elif subset.enable_wildcard:  # one line per candidate: the first, chosen before prefix/suffix (process_caption picks one)
         caption = caption.split("\n")[0]
     if subset.caption_prefix:
         caption = subset.caption_prefix + " " + caption
@@ -61,7 +65,8 @@ def canonical_caption(dataset: Any, subset: Any, caption: str) -> str:
     if subset.enable_wildcard:  # without it process_caption uses a multi-line caption whole
         caption = _first_wildcard_options(caption)
 
-    if subset.shuffle_caption or subset.token_warmup_step > 0 or subset.caption_tag_dropout_rate > 0:
+    is_single_line = (not getattr(subset, "enable_multiline_caption", False)) or ("\n" not in caption)
+    if is_single_line and (subset.shuffle_caption or subset.token_warmup_step > 0 or subset.caption_tag_dropout_rate > 0):
         separator = getattr(subset, "keep_tokens_separator", None)
         fixed_tokens, flex_tokens, fixed_suffix_tokens = [], [], []
         if separator and separator in caption:

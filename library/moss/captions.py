@@ -42,7 +42,11 @@ def _first_wildcard_options(caption: str) -> str:
 
 def canonical_caption(dataset: Any, subset: Any, caption: str) -> str:
     """train_util.BaseDataset.process_caption without randomness (same steps and joins, in the same order)."""
-    if subset.enable_wildcard:  # one line per candidate: the first one, chosen before prefix/suffix like process_caption
+    if getattr(subset, "enable_multiline_caption", False):
+        from library.train_util import split_caption_candidates
+
+        caption = split_caption_candidates(caption, subset.multiline_caption_separator)[0]
+    elif subset.enable_wildcard:  # one line per candidate: the first one, chosen before prefix/suffix like process_caption
         caption = caption.split("\n")[0]
     if subset.caption_prefix:
         caption = subset.caption_prefix + " " + caption
@@ -51,7 +55,8 @@ def canonical_caption(dataset: Any, subset: Any, caption: str) -> str:
     if subset.enable_wildcard:  # without it process_caption uses a multi-line caption whole
         caption = _first_wildcard_options(caption)
 
-    if subset.shuffle_caption or subset.token_warmup_step > 0 or subset.caption_tag_dropout_rate > 0:
+    is_single_line = (not getattr(subset, "enable_multiline_caption", False)) or ("\n" not in caption)
+    if is_single_line and (subset.shuffle_caption or subset.token_warmup_step > 0 or subset.caption_tag_dropout_rate > 0):
         separator = getattr(subset, "keep_tokens_separator", None)
         fixed, flex, suffix = [], [], []
         if separator and separator in caption:
@@ -195,14 +200,15 @@ def separator_warnings(dataset_group: Any) -> List[str]:
                                  " kohya's process_caption splits there only with shuffle_caption, caption_tag_dropout_rate"
                                  f" or token_warmup_step: the encoder sees a literal {separator!r}, e.g. {hits[0]}")
             wildcard = bool(getattr(subset, "enable_wildcard", False))
-            if not wildcard:
+            multiline = bool(getattr(subset, "enable_multiline_caption", False))
+            if not wildcard and not multiline:
                 hits = [key for key, caption in items if "\n" in caption.strip("\n")]
                 if hits:
                     lines.append(f"{len(hits)} multi-line caption file(s) in {where} with enable_wildcard off: every"
                                  " fetch encodes all their lines joined (e.g. long + medium + short as one prompt, well"
                                  " past the ~300 text tokens the VRAM estimate assumes). Set enable_wildcard = true to"
                                  f" draw one line per fetch, e.g. {hits[0]}")
-            else:
+            elif wildcard:
                 hits = [key for key, caption in items if WILDCARD_RE.search(caption)]
                 if hits:
                     lines.append(f"{len(hits)} caption(s) in {where} contain {{...}} and enable_wildcard is on:"

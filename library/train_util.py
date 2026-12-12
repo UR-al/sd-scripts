@@ -121,6 +121,8 @@ STEP_DIFFUSERS_DIR_NAME = "{}-step{:08d}"
 
 # region dataset
 
+DEFAULT_MULTILINE_CAPTION_SEPARATOR = "---===---"
+
 IMAGE_EXTENSIONS = [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".PNG", ".JPG", ".JPEG", ".WEBP", ".BMP"]
 
 try:
@@ -506,6 +508,8 @@ class BaseSubset:
         resolution_jitter_resolutions: Optional[List[int]] = None,
         resolution_jitter_batch_sizes: Optional[List[int]] = None,
         resolution_jitter_weights: Optional[List[float]] = None,
+        enable_multiline_caption: bool = False,
+        multiline_caption_separator: str = DEFAULT_MULTILINE_CAPTION_SEPARATOR,
     ) -> None:
         self.image_dir = image_dir
         self.alpha_mask = alpha_mask if alpha_mask is not None else False
@@ -516,6 +520,12 @@ class BaseSubset:
         self.keep_tokens_separator = keep_tokens_separator
         self.secondary_separator = secondary_separator
         self.enable_wildcard = enable_wildcard
+        self.enable_multiline_caption = enable_multiline_caption
+        self.multiline_caption_separator = multiline_caption_separator
+        if self.enable_multiline_caption:
+            assert (
+                self.multiline_caption_separator
+            ), "multiline_caption_separator must not be empty when enable_multiline_caption is enabled"
         self.color_aug = color_aug
         self.gamma_aug = gamma_aug
         self.gamma_aug_range = gamma_aug_range
@@ -597,6 +607,8 @@ class DreamBoothSubset(BaseSubset):
         resolution_jitter_resolutions: Optional[List[int]] = None,
         resolution_jitter_batch_sizes: Optional[List[int]] = None,
         resolution_jitter_weights: Optional[List[float]] = None,
+        enable_multiline_caption: bool = False,
+        multiline_caption_separator: str = DEFAULT_MULTILINE_CAPTION_SEPARATOR,
     ) -> None:
         assert image_dir is not None, "image_dir must be specified / image_dirは指定が必須です"
 
@@ -637,6 +649,8 @@ class DreamBoothSubset(BaseSubset):
             resolution_jitter_resolutions=resolution_jitter_resolutions,
             resolution_jitter_batch_sizes=resolution_jitter_batch_sizes,
             resolution_jitter_weights=resolution_jitter_weights,
+            enable_multiline_caption=enable_multiline_caption,
+            multiline_caption_separator=multiline_caption_separator,
         )
 
         self.is_reg = is_reg
@@ -693,6 +707,8 @@ class FineTuningSubset(BaseSubset):
         resolution_jitter_resolutions: Optional[List[int]] = None,
         resolution_jitter_batch_sizes: Optional[List[int]] = None,
         resolution_jitter_weights: Optional[List[float]] = None,
+        enable_multiline_caption: bool = False,
+        multiline_caption_separator: str = DEFAULT_MULTILINE_CAPTION_SEPARATOR,
     ) -> None:
         assert metadata_file is not None, "metadata_file must be specified / metadata_fileは指定が必須です"
 
@@ -733,6 +749,8 @@ class FineTuningSubset(BaseSubset):
             resolution_jitter_resolutions=resolution_jitter_resolutions,
             resolution_jitter_batch_sizes=resolution_jitter_batch_sizes,
             resolution_jitter_weights=resolution_jitter_weights,
+            enable_multiline_caption=enable_multiline_caption,
+            multiline_caption_separator=multiline_caption_separator,
         )
 
         self.metadata_file = metadata_file
@@ -786,6 +804,8 @@ class ControlNetSubset(BaseSubset):
         resolution_jitter_resolutions: Optional[List[int]] = None,
         resolution_jitter_batch_sizes: Optional[List[int]] = None,
         resolution_jitter_weights: Optional[List[float]] = None,
+        enable_multiline_caption: bool = False,
+        multiline_caption_separator: str = DEFAULT_MULTILINE_CAPTION_SEPARATOR,
     ) -> None:
         assert image_dir is not None, "image_dir must be specified / image_dirは指定が必須です"
 
@@ -826,6 +846,8 @@ class ControlNetSubset(BaseSubset):
             resolution_jitter_resolutions=resolution_jitter_resolutions,
             resolution_jitter_batch_sizes=resolution_jitter_batch_sizes,
             resolution_jitter_weights=resolution_jitter_weights,
+            enable_multiline_caption=enable_multiline_caption,
+            multiline_caption_separator=multiline_caption_separator,
         )
 
         self.conditioning_data_dir = conditioning_data_dir
@@ -863,6 +885,90 @@ def target_size_from_latents(latents, vae_scale_factor: int = 8):
     to match the image-path convention in ``BaseDataset.__getitem__``.
     """
     return (latents.shape[-1] * vae_scale_factor, latents.shape[-2] * vae_scale_factor)
+
+
+def normalize_multiline_caption(caption: str) -> str:
+    """Normalize a multi-line caption: strip trailing whitespace of each line and remove leading/trailing blank lines.
+
+    Leading whitespace of each line and blank lines in the middle are kept, because they may be intentional
+    (indentation, paragraph breaks).
+    """
+    lines = [line.rstrip() for line in caption.split("\n")]
+    while lines and lines[0] == "":
+        lines.pop(0)
+    while lines and lines[-1] == "":
+        lines.pop()
+    return "\n".join(lines)
+
+
+def split_caption_candidates(caption: str, separator: str) -> List[str]:
+    """Split a multi-line caption into candidates by separator lines.
+
+    A line whose stripped content starts with ``separator`` is a separator line. Text after ``#`` on a separator line
+    is a comment. Any other non-blank text between the separator and the comment is reserved for future extensions
+    (e.g. sampling weights) and raises ``ValueError``.
+
+    Each candidate is normalized with :func:`normalize_multiline_caption`; empty candidates are dropped.
+    Returns ``[""]`` if no candidate remains.
+    """
+    assert separator, "separator must not be empty"
+
+    candidates: List[str] = []
+    current: List[str] = []
+    for line in caption.split("\n"):
+        stripped = line.strip()
+        if stripped.startswith(separator):
+            reserved = stripped[len(separator) :].split("#", 1)[0].strip()
+            if reserved:
+                raise ValueError(
+                    "unsupported text after caption candidate separator (only `#` comments are allowed)"
+                    + f" / キャプション候補の区切り行の後ろに未対応の文字列があります（`#` によるコメントのみ指定可能です）: {line!r}"
+                )
+            candidates.append("\n".join(current))
+            current = []
+        else:
+            current.append(line)
+    candidates.append("\n".join(current))
+
+    candidates = [normalize_multiline_caption(c) for c in candidates]
+    candidates = [c for c in candidates if c != ""]
+    return candidates if candidates else [""]
+
+
+def read_caption(
+    img_path: str, caption_extension: str, enable_wildcard: bool, enable_multiline_caption: bool = False
+) -> Optional[str]:
+    """Read the caption file for an image. Returns None if no caption file is found.
+
+    - enable_multiline_caption: the whole file is returned as is (line breaks and inner blank lines kept; separator
+      lines are processed later via ``split_caption_candidates``).
+    - otherwise (fork default & enable_wildcard): every non-empty line is stripped and joined with ``\\n``.
+    """
+    base_name = os.path.splitext(img_path)[0]
+    base_name_face_det = base_name
+    tokens = base_name.split("_")
+    if len(tokens) >= 5:
+        base_name_face_det = "_".join(tokens[:-4])
+    cap_paths = [base_name + caption_extension, base_name_face_det + caption_extension]
+
+    caption = None
+    for cap_path in cap_paths:
+        if os.path.isfile(cap_path):
+            with open(cap_path, "rt", encoding="utf-8") as f:
+                try:
+                    lines = f.readlines()
+                except UnicodeDecodeError as e:
+                    logger.error(f"illegal char in file (not UTF-8) / ファイルにUTF-8以外の文字があります: {cap_path}")
+                    raise e
+                assert len(lines) > 0, f"caption file is empty / キャプションファイルが空です: {cap_path}"
+                if enable_multiline_caption:
+                    caption = "".join(lines)  # 改行を含めてそのまま（正規化は候補分割時に行う）
+                else:
+                    # every non-empty line, joined by newlines (空行を除く、改行で連結). With enable_wildcard
+                    # process_caption picks one line per step; without it the whole file is the caption.
+                    caption = "\n".join([line.strip() for line in lines if line.strip() != ""])
+            break
+    return caption
 
 
 class BaseDataset(torch.utils.data.Dataset):
@@ -949,6 +1055,7 @@ class BaseDataset(torch.utils.data.Dataset):
 
         self.image_data: Dict[str, ImageInfo] = {}
         self.image_to_subset: Dict[str, Union[DreamBoothSubset, FineTuningSubset]] = {}
+        self.has_multiple_caption_candidates = False
 
         self.replacements = {}
 
@@ -1093,10 +1200,22 @@ class BaseDataset(torch.utils.data.Dataset):
                         logger.info(f"[Subset '{subset.image_dir}'] Protected tags: {subset._protected_tags}")
         return digest
 
+    def validate_caption_candidates(self, subset: BaseSubset, captions: Sequence[str]):
+        """Validate separator lines of multi-line captions at loading time and record whether any image has
+        multiple candidates. Does nothing if ``enable_multiline_caption`` is disabled."""
+        if not getattr(subset, "enable_multiline_caption", False):
+            return
+        for caption in captions:
+            candidates = split_caption_candidates(caption, subset.multiline_caption_separator)  # raises ValueError if invalid
+            if len(candidates) > 1:
+                self.has_multiple_caption_candidates = True
+
     def process_caption(self, subset: BaseSubset, caption):
-        # with enable_wildcard every line of a multi-line caption is one candidate: pick the line BEFORE adding
-        # prefix/suffix so each candidate gets both (upstream PR #2454). Without it the caption is used whole.
-        if subset.enable_wildcard and "\n" in caption:
+        # select one caption from candidates BEFORE adding prefix/suffix so each candidate gets both.
+        if getattr(subset, "enable_multiline_caption", False):
+            candidates = split_caption_candidates(caption, subset.multiline_caption_separator)
+            caption = random.choice(candidates) if len(candidates) > 1 else candidates[0]
+        elif subset.enable_wildcard and "\n" in caption:
             caption = random.choice(caption.split("\n"))
 
         # caption に prefix/suffix を付ける
@@ -1144,7 +1263,12 @@ class BaseDataset(torch.utils.data.Dataset):
                 caption = caption.replace(replacer1, "{").replace(replacer2, "}")
             # without enable_wildcard a multi-line caption is used whole (it used to be cut to its first line)
 
-            if subset.shuffle_caption or subset.token_warmup_step > 0 or subset.caption_tag_dropout_rate > 0:
+            # shuffle / tag dropout / token warmup are applied only to single-line captions under
+            # enable_multiline_caption: a multi-line candidate containing line breaks is kept intact
+            is_single_line = (not getattr(subset, "enable_multiline_caption", False)) or ("\n" not in caption)
+            if is_single_line and (
+                subset.shuffle_caption or subset.token_warmup_step > 0 or subset.caption_tag_dropout_rate > 0
+            ):
                 original_caption = caption
                 fixed_tokens = []
                 flex_tokens = []
@@ -1246,7 +1370,9 @@ class BaseDataset(torch.utils.data.Dataset):
         encoder with a literal separator), secondary separator and replacements. No caption dropout,
         shuffle, tag dropout or token warmup truncation.
         """
-        if subset.enable_wildcard:
+        if getattr(subset, "enable_multiline_caption", False):
+            caption = split_caption_candidates(caption, subset.multiline_caption_separator)[0]
+        elif subset.enable_wildcard:
             # multiline: first line (process_caption picks a random one), chosen before prefix/suffix
             caption = caption.split("\n")[0]
 
@@ -1267,7 +1393,10 @@ class BaseDataset(torch.utils.data.Dataset):
             caption = caption.replace(replacer1, "{").replace(replacer2, "}")
 
         # The fixed|flex|suffix split and separator join of process_caption, in the original tag order.
-        if subset.shuffle_caption or subset.token_warmup_step > 0 or subset.caption_tag_dropout_rate > 0:
+        is_single_line = (not getattr(subset, "enable_multiline_caption", False)) or ("\n" not in caption)
+        if is_single_line and (
+            subset.shuffle_caption or subset.token_warmup_step > 0 or subset.caption_tag_dropout_rate > 0
+        ):
             separator = getattr(subset, "keep_tokens_separator", None)
             fixed_tokens = []
             flex_tokens = []
@@ -1309,7 +1438,13 @@ class BaseDataset(torch.utils.data.Dataset):
         """
         if self.caption_aug_variant_count <= 1:
             return 0
-        if subset.shuffle_caption or subset.caption_dropout_rate > 0 or subset.caption_tag_dropout_rate > 0 or subset.enable_wildcard:
+        if (
+            subset.shuffle_caption
+            or subset.caption_dropout_rate > 0
+            or subset.caption_tag_dropout_rate > 0
+            or subset.enable_wildcard
+            or (getattr(subset, "enable_multiline_caption", False) and self.has_multiple_caption_candidates)
+        ):
             return self.caption_aug_variant_count
         return 0
 
@@ -1320,6 +1455,10 @@ class BaseDataset(torch.utils.data.Dataset):
             digest = self._load_protected_tags(subset, refresh=True)
             if getattr(subset, "protected_tags_file", None) or getattr(self, "protected_tags_file", None):
                 protected_config["protected_tags_digest"] = digest
+        multiline_config = {}
+        if getattr(subset, "enable_multiline_caption", False):
+            multiline_config["enable_multiline_caption"] = True
+            multiline_config["multiline_caption_separator"] = subset.multiline_caption_separator
         return compute_aug_config_hash(
             {
                 "shuffle_caption": subset.shuffle_caption,
@@ -1334,20 +1473,27 @@ class BaseDataset(torch.utils.data.Dataset):
                 "enable_wildcard": subset.enable_wildcard,
                 "replacements": self.replacements,
                 **protected_config,
+                **multiline_config,
             }
         )
 
     @staticmethod
     def _stratified_caption_lines(subset: BaseSubset, caption: str, num_variants: int) -> Optional[List[str]]:
-        """The lines for variants 1..num_variants-1 of a multi-line wildcard caption, or None (not multi-line / no
-        wildcard: the variants sample the whole caption as before).
+        """The candidates for variants 1..num_variants-1 of a multi-line wildcard or multi-candidate caption, or None.
 
-        Every line gets num_variants // len(lines) slots and a random set of the remaining num_variants % len(lines)
-        lines one more; variant 0 (the canonical caption = first line) uses one of the first line's slots. The rest are
-        shuffled, so which variant holds which line is random but the counts are exact."""
-        if not subset.enable_wildcard or not caption or "\n" not in caption:
+        Every candidate gets num_variants // len(lines) slots and a random set of the remaining num_variants % len(lines)
+        candidates one more; variant 0 (the canonical caption = first candidate) uses one of slot 0. The rest are
+        shuffled, so which variant holds which candidate is random but the counts are exact."""
+        if getattr(subset, "enable_multiline_caption", False):
+            if not caption:
+                return None
+            lines = split_caption_candidates(caption, subset.multiline_caption_separator)
+            if len(lines) <= 1:
+                return None
+        elif subset.enable_wildcard and caption and "\n" in caption:
+            lines = caption.split("\n")
+        else:
             return None
-        lines = caption.split("\n")
         n = len(lines)
         full, rem = divmod(num_variants, n)
         extra = set(random.sample(range(n), rem)) if rem else set()
@@ -2025,7 +2171,13 @@ class BaseDataset(torch.utils.data.Dataset):
         )
 
     def is_text_encoder_output_cacheable(self, cache_supports_dropout: bool = False):
-        variants_enabled = self.caption_aug_variant_count > 1
+        variants_enabled = getattr(self, "caption_aug_variant_count", 0) > 1
+        if getattr(self, "has_multiple_caption_candidates", False) and not variants_enabled:
+            logger.error(
+                "Text Encoder outputs cannot be cached because some captions have multiple candidates (enable_multiline_caption with separator lines): one candidate is chosen randomly at each step"
+                + " / 複数のキャプション候補を持つ画像があるため（enable_multiline_caption と区切り行）、Text Encoder の出力をキャッシュできません。候補はステップごとにランダムに選ばれます"
+            )
+            return False
         if not variants_enabled and any(subset.enable_wildcard for subset in self.subsets):
             logger.warning(
                 "enable_wildcard with cached Text Encoder outputs and no --cache_caption_variants: the first line and the"
@@ -3221,32 +3373,6 @@ class DreamBoothDataset(BaseDataset):
             self.bucket_no_upscale = False
             self.multires_training = False
 
-        def read_caption(img_path, caption_extension, enable_wildcard):
-            # captionの候補ファイル名を作る
-            base_name = os.path.splitext(img_path)[0]
-            base_name_face_det = base_name
-            tokens = base_name.split("_")
-            if len(tokens) >= 5:
-                base_name_face_det = "_".join(tokens[:-4])
-            cap_paths = [base_name + caption_extension, base_name_face_det + caption_extension]
-
-            caption = None
-            for cap_path in cap_paths:
-                if os.path.isfile(cap_path):
-                    with open(cap_path, "rt", encoding="utf-8") as f:
-                        try:
-                            lines = f.readlines()
-                        except UnicodeDecodeError as e:
-                            logger.error(f"illegal char in file (not UTF-8) / ファイルにUTF-8以外の文字があります: {cap_path}")
-                            raise e
-                        assert len(lines) > 0, f"caption file is empty / キャプションファイルが空です: {cap_path}"
-                        # every non-empty line, joined by newlines (空行を除く、改行で連結). With enable_wildcard
-                        # process_caption picks one line per step; without it the whole file is the caption (it used to
-                        # keep only the first line, silently cutting multi-paragraph natural-language captions)
-                        caption = "\n".join([line.strip() for line in lines if line.strip() != ""])
-                    break
-            return caption
-
         def load_dreambooth_dir(subset: DreamBoothSubset):
             if not os.path.isdir(subset.image_dir):
                 logger.warning(f"not directory: {subset.image_dir}")
@@ -3369,7 +3495,9 @@ class DreamBoothDataset(BaseDataset):
                 captions = []
                 missing_captions = []
                 for img_path in tqdm(img_paths, desc="read caption"):
-                    cap_for_img = read_caption(img_path, subset.caption_extension, subset.enable_wildcard)
+                    cap_for_img = read_caption(
+                        img_path, subset.caption_extension, subset.enable_wildcard, subset.enable_multiline_caption
+                    )
                     if cap_for_img is None and subset.class_tokens is None:
                         logger.warning(
                             f"neither caption file nor class tokens are found. use empty caption for {img_path} / キャプションファイルもclass tokenも見つかりませんでした。空のキャプションを使用します: {img_path}"
@@ -3383,7 +3511,10 @@ class DreamBoothDataset(BaseDataset):
                         else:
                             captions.append(cap_for_img)
 
-            if not subset.enable_wildcard:
+            # validate separator lines of multi-line captions (raises ValueError if invalid)
+            self.validate_caption_candidates(subset, captions)
+
+            if not subset.enable_wildcard and not subset.enable_multiline_caption:
                 multi_line = sum(1 for caption in captions if caption and "\n" in caption)
                 if multi_line:
                     logger.info(
@@ -3512,15 +3643,41 @@ class DreamBoothDataset(BaseDataset):
         self.num_val_images = num_val_images
 
 
-def build_finetuning_caption(subset: BaseSubset, caption: str, tags: Optional[str]) -> str:
+def build_finetuning_caption(subset: BaseSubset, caption, tags: Optional[str]) -> str:
     """Combine a metadata caption with its tags (FineTuningDataset).
 
-    With enable_wildcard the tags are appended to every non-empty caption line (one candidate per line); an entry
-    with tags but no caption lines uses the tags as they are (upstream build_finetuning_caption). Without it the
-    tags are appended once to the whole caption."""
+    - enable_multiline_caption: ``caption`` may be a string (which may contain separator lines) or a list of strings
+      (each element is a candidate). ``tags`` is appended to each candidate.
+    - enable_wildcard: ``tags`` is appended to every non-empty caption line (one candidate per line).
+    - otherwise: ``tags`` is appended once to the whole caption.
+    """
+    if isinstance(caption, list):
+        if not getattr(subset, "enable_multiline_caption", False):
+            raise ValueError(
+                "caption must be a string unless enable_multiline_caption is enabled"
+                + " / enable_multiline_caption が無効の場合、caption は文字列でなければなりません"
+            )
+        if not all(isinstance(c, str) for c in caption):
+            raise ValueError(
+                "all elements of caption list must be strings / caption のリストの要素はすべて文字列でなければなりません"
+            )
+        caption = f"\n{subset.multiline_caption_separator}\n".join(caption)
+
+    if caption is None:
+        caption = ""
+
     if tags is None or len(tags) == 0:
         return caption
+
+    if getattr(subset, "enable_multiline_caption", False):
+        candidates = split_caption_candidates(caption, subset.multiline_caption_separator)
+        if candidates == [""]:
+            return tags
+        candidates = [f"{c}{subset.caption_separator}{tags}" for c in candidates]
+        return f"\n{subset.multiline_caption_separator}\n".join(candidates)
+
     if subset.enable_wildcard:
+        tags = tags.replace("\n", subset.caption_separator)
         caption_lines = [line for line in caption.split("\n") if line.strip() != ""]
         if caption_lines:
             return "\n".join([f"{line}{subset.caption_separator}{tags}" for line in caption_lines])
@@ -3671,6 +3828,7 @@ class FineTuningDataset(BaseDataset):
 
             # Collect tags and sizes
             tags_list = []
+            captions = []  # for validation of multi-line caption candidates
             size_set_from_metadata = 0
             size_set_from_cache_filename = 0
             num_filtered = 0
@@ -3700,14 +3858,12 @@ class FineTuningDataset(BaseDataset):
                     if npz_path is not None:
                         npz_paths.remove(npz_path)
 
-                if caption is None:
-                    caption = ""
-
-                if subset.enable_wildcard and tags is not None:
-                    tags = tags.replace("\n", subset.caption_separator)  # tags must be single line
                 caption = build_finetuning_caption(subset, caption, tags)
                 if tags is not None and len(tags) > 0:
+                    if subset.enable_wildcard and not getattr(subset, "enable_multiline_caption", False):
+                        tags = tags.replace("\n", subset.caption_separator)  # tags must be single line
                     tags_list.append(tags)
+                captions.append(caption)
 
                 image_info = ImageInfo(
                     image_key=image_key, num_repeats=subset.num_repeats, caption=caption,
@@ -3752,6 +3908,9 @@ class FineTuningDataset(BaseDataset):
             if num_filtered > 0:
                 logger.info(f"filtered {num_filtered} images by original resolution from {subset.metadata_file}")
             self.num_train_images += len(metadata) * subset.num_repeats
+
+            # validate separator lines of multi-line captions (raises ValueError if invalid)
+            self.validate_caption_candidates(subset, captions)
 
             # TODO do not record tag freq when no tag
             self.set_tag_frequency(os.path.basename(subset.metadata_file), tags_list)
@@ -3835,6 +3994,8 @@ class ControlNetDataset(BaseDataset):
                 resolution=subset.resolution,
                 min_bucket_reso=subset.min_bucket_reso,
                 max_bucket_reso=subset.max_bucket_reso,
+                enable_multiline_caption=subset.enable_multiline_caption,
+                multiline_caption_separator=subset.multiline_caption_separator,
             )
             db_subsets.append(db_subset)
 
@@ -3865,6 +4026,7 @@ class ControlNetDataset(BaseDataset):
 
         # config_util等から参照される値をいれておく（若干微妙なのでなんとかしたい）
         self.image_data = self.dreambooth_dataset_delegate.image_data
+        self.has_multiple_caption_candidates = self.dreambooth_dataset_delegate.has_multiple_caption_candidates
         self.batch_size = batch_size
         self.num_train_images = self.dreambooth_dataset_delegate.num_train_images
         self.num_reg_images = self.dreambooth_dataset_delegate.num_reg_images
@@ -6458,6 +6620,19 @@ def add_dataset_arguments(
         "--enable_wildcard",
         action="store_true",
         help="enable wildcard for caption (e.g. '{image|picture|rendition}') / captionのワイルドカードを有効にする（例：'{image|picture|rendition}'）",
+    )
+    parser.add_argument(
+        "--enable_multiline_caption",
+        action="store_true",
+        help="use multi-line captions as they are (including line breaks). Multiple caption candidates can be separated by lines starting with `--multiline_caption_separator`, and one is chosen randomly at each step"
+        + " / 複数行のキャプションを改行を含めてそのまま使う。`--multiline_caption_separator` で始まる行で複数のキャプション候補を区切ると、ステップごとにランダムに1つが選ばれる",
+    )
+    parser.add_argument(
+        "--multiline_caption_separator",
+        type=str,
+        default=DEFAULT_MULTILINE_CAPTION_SEPARATOR,
+        help="prefix of the lines which separate caption candidates when `--enable_multiline_caption` is enabled. Text after `#` on the line is a comment"
+        + " / `--enable_multiline_caption` 有効時に、キャプション候補を区切る行の先頭文字列。行内の `#` 以降はコメント",
     )
     parser.add_argument(
         "--caption_prefix",
