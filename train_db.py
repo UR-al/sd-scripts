@@ -214,6 +214,7 @@ def train(args):
         collate_fn=collator,
         num_workers=n_workers,
         persistent_workers=args.persistent_data_loader_workers,
+        **train_util.dataloader_transfer_kwargs(args, n_workers),
     )
 
     # 学習ステップ数を計算する
@@ -536,7 +537,7 @@ def setup_parser() -> argparse.ArgumentParser:
     train_util.add_sd_models_arguments(parser)
     sai_model_spec.add_model_spec_arguments(parser)
     train_util.add_dataset_arguments(parser, True, False, True)
-    train_util.add_training_arguments(parser, True)
+    train_util.add_training_arguments(parser, True, with_dataloader=True)
     train_util.add_masked_loss_arguments(parser)
     deepspeed_utils.add_deepspeed_arguments(parser)
     train_util.add_sd_saving_arguments(parser)
