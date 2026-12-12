@@ -5635,10 +5635,38 @@ def add_optimizer_arguments(parser: argparse.ArgumentParser):
     )
 
 
-def add_training_arguments(parser: argparse.ArgumentParser, support_dreambooth: bool):
+def add_dataloader_arguments(parser: argparse.ArgumentParser):
+    parser.add_argument(
+        "--pin_data_loader_memory",
+        action="store_true",
+        help="Pins dataloader memory, may speed up dataloader operations.",
+    )
+
+    parser.add_argument(
+        "--pin_memory",
+        action="store_true",
+        help="Pin memory for faster GPU loading / GPU の読み込みを高速化するためのピンメモリ",
+    )
+
+    parser.add_argument(
+        "--data_loader_prefetch_factor",
+        type=int,
+        default=None,
+        help="Batches queued per worker for training and validation. Requires workers > 0. Higher values use more host RAM.",
+    )
+    parser.add_argument(
+        "--non_blocking_data_transfer",
+        action="store_true",
+        help="Use Accelerate's non-blocking batch transfers. Requires pin_memory or pin_data_loader_memory.",
+    )
+
+
+def add_training_arguments(parser: argparse.ArgumentParser, support_dreambooth: bool, *, with_dataloader: bool = False):
     from library import run_control
 
     run_control.add_run_control_arguments(parser)
+    if with_dataloader:
+        add_dataloader_arguments(parser)
     parser.add_argument(
         "--output_dir", type=str, default=None, help="directory to output trained model / 学習後のモデル出力先ディレクトリ"
     )
@@ -5777,12 +5805,22 @@ def add_training_arguments(parser: argparse.ArgumentParser, support_dreambooth: 
             "ofi",
             "fx2trt",
             "onnxrt",
-            "tensort",
+            "tensorrt",
+            "tensort",  # accepted by older parsers as a misspelling of tensorrt
             "ipex",
             "tvm",
         ],
         help="dynamo backend type (default is inductor) / dynamoのbackendの種類（デフォルトは inductor）",
     )
+    parser.add_argument("--torch_compile_mode", default="default",
+                        choices=["default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"],
+                        help="Inductor mode for --torch_compile. Autotuning adds startup time and can require more VRAM.")
+    parser.add_argument("--torch_compile_fullgraph", action="store_true",
+                        help="Require a single graph per compiled region. Graph breaks will raise an error.")
+    parser.add_argument("--torch_compile_static", action="store_true",
+                        help="Specialize compiled graphs to input shapes. Different resolution buckets may recompile.")
+    parser.add_argument("--torch_compile_disable_regional", action="store_true",
+                        help="Compile the whole model instead of repeated regions. May increase startup time and VRAM.")
     parser.add_argument("--xformers", action="store_true", help="use xformers for CrossAttention / CrossAttentionにxformersを使う")
     parser.add_argument(
         "--sdpa",
@@ -6468,12 +6506,64 @@ def enable_high_vram(args: argparse.Namespace):
         HIGH_VRAM = True
 
 
+def dataloader_prefetch_kwargs(args: argparse.Namespace, num_workers: int) -> dict:
+    """Use PyTorch's default unless an explicit per-worker queue length was requested."""
+    factor = getattr(args, "data_loader_prefetch_factor", None)
+    if factor is None:
+        return {}
+    if type(factor) is not int or factor < 1 or num_workers < 1:
+        raise ValueError("--data_loader_prefetch_factor must be a positive integer and requires at least one worker")
+    return {"prefetch_factor": factor}
+
+
+def dataloader_transfer_kwargs(args: argparse.Namespace, num_workers: int) -> dict:
+    """Only pass explicit overrides. Preserve PyTorch defaults and the live TE queue in MOSS."""
+    options = dataloader_prefetch_kwargs(args, num_workers)
+    if getattr(args, "pin_memory", False) or getattr(args, "pin_data_loader_memory", False):
+        options["pin_memory"] = True
+    return options
+
+
+def _dynamo_plugin(args: argparse.Namespace):
+    if not getattr(args, "torch_compile", False):
+        return None
+    backend = getattr(args, "dynamo_backend", "inductor")
+    if backend == "tensort":
+        backend = "tensorrt"
+    mode = getattr(args, "torch_compile_mode", "default")
+    if backend != "inductor" and mode != "default":
+        raise ValueError("--torch_compile_mode overrides require --dynamo_backend=inductor")
+    try:
+        return TorchDynamoPlugin(
+            backend=backend,
+            mode=mode,
+            fullgraph=getattr(args, "torch_compile_fullgraph", False),
+            dynamic=not getattr(args, "torch_compile_static", False),
+            use_regional_compilation=not getattr(args, "torch_compile_disable_regional", False),
+        )
+    except ValueError as exc:
+        raise ValueError(f"Installed accelerate does not support --dynamo_backend={backend}: {exc}") from exc
+
+
 def verify_training_args(args: argparse.Namespace):
     r"""
     Verify training arguments. Also reflect highvram option to global variable
     学習用引数を検証する。あわせて highvram オプションの指定をグローバル変数に反映する
     """
     enable_high_vram(args)
+
+    workers = getattr(args, "max_data_loader_n_workers", 0)
+    if type(workers) is not int or workers < 0:
+        raise ValueError("--max_data_loader_n_workers must be a non-negative integer")
+    if workers == 0 and getattr(args, "persistent_data_loader_workers", False):
+        logger.warning("--persistent_data_loader_workers disabled because --max_data_loader_n_workers is zero")
+        args.persistent_data_loader_workers = False
+    dataloader_prefetch_kwargs(args, workers)
+    _dynamo_plugin(args)  # Validate against the installed Accelerate version before loading weights.
+    if getattr(args, "non_blocking_data_transfer", False) and not (
+        getattr(args, "pin_memory", False) or getattr(args, "pin_data_loader_memory", False)
+    ):
+        raise ValueError("--non_blocking_data_transfer requires --pin_memory or --pin_data_loader_memory")
 
     if args.v2 and args.clip_skip is not None:
         logger.warning("v2 with clip_skip will be unexpected / v2でclip_skipを使用することは想定されていません")
@@ -7937,19 +8027,7 @@ def prepare_accelerator(args: argparse.Namespace):
             if args.wandb_api_key is not None:
                 wandb.login(key=args.wandb_api_key)
 
-    # torch.compile のオプション。 NO の場合は torch.compile は使わない
-    # torch.compile のオプション。 NO の場合は torch.compile は使わない
-    if args.torch_compile:
-        # Configure the compilation backend
-        dynamo_plugin = TorchDynamoPlugin(
-            backend="inductor",  # Options: "inductor", "aot_eager", "aot_nvfuser", etc.
-            mode="default",      # Options: "default", "reduce-overhead", "max-autotune"
-            fullgraph=False,
-            dynamic=True,
-            use_regional_compilation=True,
-        )
-    else:
-        dynamo_plugin = None
+    dynamo_plugin = _dynamo_plugin(args)
 
     #    (
     #        InitProcessGroupKwargs(
@@ -7975,6 +8053,15 @@ def prepare_accelerator(args: argparse.Namespace):
     kwargs_handlers = [i for i in kwargs_handlers if i is not None]
     deepspeed_plugin = deepspeed_utils.prepare_deepspeed_plugin(args)
 
+    loader_options = {}
+    if getattr(args, "non_blocking_data_transfer", False):
+        try:
+            from accelerate.utils import DataLoaderConfiguration
+
+            loader_options["dataloader_config"] = DataLoaderConfiguration(non_blocking=True)
+        except (ImportError, TypeError) as exc:
+            raise ValueError("Installed accelerate lacks non-blocking transfers. Disable --non_blocking_data_transfer.") from exc
+
     accelerator = Accelerator(
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         mixed_precision=args.mixed_precision,
@@ -7983,6 +8070,7 @@ def prepare_accelerator(args: argparse.Namespace):
         kwargs_handlers=kwargs_handlers,
         dynamo_plugin=dynamo_plugin,
         deepspeed_plugin=deepspeed_plugin,
+        **loader_options,
     )
     return accelerator
 
@@ -10200,7 +10288,9 @@ def dataloader_persistent_workers(persistent: bool, num_workers: int, refreshes_
     persistent worker keeps the copy of the dataset it received at the first epoch, so the refreshed variants would never
     reach training (review 2026-11-05). Workers are then started per epoch, at the cost of their start-up time.
     """
-    if persistent and num_workers > 0 and refreshes_dataset:
+    if num_workers <= 0:
+        return False
+    if persistent and refreshes_dataset:
         logger.warning(
             "--persistent_data_loader_workers is off for the training DataLoader: --cache_aug_refresh_epochs refreshes"
             " the dataset between epochs, and persistent workers would keep their first copy of it"

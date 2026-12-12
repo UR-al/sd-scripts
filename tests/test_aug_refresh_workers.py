@@ -59,8 +59,8 @@ def test_persistent_workers_are_kept_without_a_refresh():
     assert train_util.dataloader_persistent_workers(True, 4, refreshes_dataset=False) is True
     assert train_util.dataloader_persistent_workers(False, 4, refreshes_dataset=True) is False
     assert train_util.dataloader_persistent_workers(False, 4, refreshes_dataset=False) is False
-    # in-process loading (0 workers) sees the refresh anyway: the option is passed on unchanged
-    assert train_util.dataloader_persistent_workers(True, 0, refreshes_dataset=True) is True
+    # In-process loading sees the refresh. PyTorch disallows persistent_workers when num_workers is zero.
+    assert train_util.dataloader_persistent_workers(True, 0, refreshes_dataset=True) is False
 
 
 def test_train_network_decides_persistent_workers_with_the_refresh():

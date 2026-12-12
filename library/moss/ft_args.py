@@ -293,7 +293,7 @@ def setup_parser() -> argparse.ArgumentParser:
     add_logging_arguments(parser)
     train_util.add_sd_models_arguments(parser)
     train_util.add_dataset_arguments(parser, True, True, True)
-    train_util.add_training_arguments(parser, False)
+    train_util.add_training_arguments(parser, False, with_dataloader=True)
     train_util.add_masked_loss_arguments(parser)
     deepspeed_utils.add_deepspeed_arguments(parser)
     train_util.add_sd_saving_arguments(parser)

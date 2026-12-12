@@ -717,8 +717,8 @@ def _train_loop(run: Run, train_dataset_group, collator, current_epoch, current_
         train_dataset_group.attach_epoch_value(current_epoch)  # each epoch's bucket shuffle before its first fetch
     train_dataset_group.set_max_train_steps(max_steps)
     n_workers = min(args.max_data_loader_n_workers, os.cpu_count() or 1)
-    loader_kwargs = {}
-    if run.te_feed is not None and n_workers > 0:
+    loader_kwargs = train_util.dataloader_transfer_kwargs(args, n_workers)
+    if run.te_feed is not None and n_workers > 0 and "prefetch_factor" not in loader_kwargs:
         # the encode-ahead pulls `ahead` batches at once: let the workers keep that many ready (CPU batches; accelerate
         # moves each one to the device only when it is yielded, so VRAM does not change)
         loader_kwargs["prefetch_factor"] = live_prefetch_factor(run.te_feed.ahead, n_workers)
