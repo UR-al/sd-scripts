@@ -149,9 +149,22 @@ class RoutedLokrConfig:
     # "boost" windows train that expert only (shared branch and dora_scale get no gradient)
     group_steps: bool = False
     expert_ratio: Optional[Tuple[float, ...]] = None
-    # routed_expert_cap (needs routed_group_steps): one int per trainable expert, the most base windows the expert gets
-    # in one epoch (0 = no cap); a capped expert trains on a rotating subset of its rows (library/routed_group_steps.py)
+    # routed_expert_cap (needs routed_group_steps or routed_async_accum): one int per trainable expert, the most base
+    # windows the expert gets in one epoch (0 = no cap); a capped expert trains on a rotating subset of its rows
+    # (library/routed_group_steps.py)
     expert_cap: Optional[Tuple[int, ...]] = None
+    # routed_expert_cap_rows (needs routed_group_steps or routed_async_accum): row/image-unit cap per trainable expert
+    # (0 = no cap); converted to ceil(rows / group) windows so changing G_expert preserves image exposure per epoch.
+    expert_cap_rows: Optional[Tuple[int, ...]] = None
+    # routed_async_accum (library/routed_async_accum.py): mixed-route micro-step stream with per-branch async gradient
+    # accumulation (shared steps every G_shared mixed images; each expert steps only when G_expert of its own images
+    # accumulate), optional automatic early shared freeze, and per-group local LR warmup.
+    async_accum: bool = False
+    shared_accum: Optional[int] = None
+    expert_accum: Optional[int] = None
+    shared_freeze_steps: int = 0
+    shared_freeze_epoch: int = 0
+    local_warmup_steps: int = 0
 
     @property
     def num_experts(self) -> int:
@@ -288,6 +301,74 @@ def parse_config(kw: dict) -> RoutedLokrConfig:
         raise _err(f"expert_lr_ratio={expert_lr_ratio}: must be > 0", f"expert_lr_ratio={expert_lr_ratio}: 0보다 커야 합니다")
 
     group_steps = _bool(kw, "routed_group_steps", False)
+    async_accum = _bool(kw, "routed_async_accum", False)
+    if group_steps and async_accum:
+        raise _err(
+            "routed_async_accum=true cannot be combined with routed_group_steps=true (choose one step mode)",
+            "routed_async_accum=true 는 routed_group_steps=true 와 함께 쓸 수 없습니다(둘 중 하나만 선택하세요)",
+        )
+
+    shared_accum = _int(kw, "routed_shared_accum", None)
+    if shared_accum is not None:
+        if not async_accum:
+            raise _err(
+                "routed_shared_accum needs routed_async_accum=true",
+                "routed_shared_accum 는 routed_async_accum=true 와 함께만 쓸 수 있습니다",
+            )
+        if shared_accum < 1:
+            raise _err(
+                f"routed_shared_accum={shared_accum}: must be >= 1",
+                f"routed_shared_accum={shared_accum}: 1 이상이어야 합니다",
+            )
+
+    expert_accum = _int(kw, "routed_expert_accum", None)
+    if expert_accum is not None:
+        if not async_accum:
+            raise _err(
+                "routed_expert_accum needs routed_async_accum=true",
+                "routed_expert_accum 는 routed_async_accum=true 와 함께만 쓸 수 있습니다",
+            )
+        if expert_accum < 1:
+            raise _err(
+                f"routed_expert_accum={expert_accum}: must be >= 1",
+                f"routed_expert_accum={expert_accum}: 1 이상이어야 합니다",
+            )
+
+    shared_freeze_steps = _int(kw, "routed_shared_freeze_steps", 0) or 0
+    shared_freeze_epoch = _int(kw, "routed_shared_freeze_epoch", 0) or 0
+    if shared_freeze_steps < 0:
+        raise _err(
+            f"routed_shared_freeze_steps={shared_freeze_steps}: must be >= 0",
+            f"routed_shared_freeze_steps={shared_freeze_steps}: 0 이상이어야 합니다",
+        )
+    if shared_freeze_epoch < 0:
+        raise _err(
+            f"routed_shared_freeze_epoch={shared_freeze_epoch}: must be >= 0",
+            f"routed_shared_freeze_epoch={shared_freeze_epoch}: 0 이상이어야 합니다",
+        )
+    if shared_freeze_steps > 0 and shared_freeze_epoch > 0:
+        raise _err(
+            "specify at most one of routed_shared_freeze_steps and routed_shared_freeze_epoch",
+            "routed_shared_freeze_steps 와 routed_shared_freeze_epoch 는 둘 중 하나만 지정할 수 있습니다",
+        )
+    if (shared_freeze_steps > 0 or shared_freeze_epoch > 0) and parent_path:
+        raise _err(
+            "routed_shared_freeze_steps/epoch cannot be used with routed_parent (the parent's shared branch is already frozen)",
+            "routed_shared_freeze_steps/epoch 는 routed_parent 와 함께 쓸 수 없습니다(부모 공통 브랜치가 이미 동결 상태입니다)",
+        )
+
+    local_warmup_steps = _int(kw, "routed_local_warmup_steps", 0) or 0
+    if local_warmup_steps < 0:
+        raise _err(
+            f"routed_local_warmup_steps={local_warmup_steps}: must be >= 0",
+            f"routed_local_warmup_steps={local_warmup_steps}: 0 이상이어야 합니다",
+        )
+    if local_warmup_steps > 0 and not async_accum:
+        raise _err(
+            "routed_local_warmup_steps needs routed_async_accum=true",
+            "routed_local_warmup_steps 는 routed_async_accum=true 와 함께만 쓸 수 있습니다",
+        )
+
     raw_ratio = kw.get("routed_expert_ratio")
     tokens: List[str] = []
     if isinstance(raw_ratio, str):
@@ -312,9 +393,9 @@ def parse_config(kw: dict) -> RoutedLokrConfig:
         if not all(math.isfinite(w) and w > 0 for w in expert_ratio):
             raise _err(f"routed_expert_ratio={list(expert_ratio)}: every weight must be a finite number > 0",
                        f"routed_expert_ratio={list(expert_ratio)}: 모든 가중치는 0보다 큰 유한한 수여야 합니다")
-        if not group_steps:
-            raise _err("routed_expert_ratio needs routed_group_steps=true (the ratio is counted in grouped steps)",
-                       "routed_expert_ratio 는 routed_group_steps=true 와 함께만 쓸 수 있습니다(비율을 묶음 스텝으로 셉니다)")
+        if not (group_steps or async_accum):
+            raise _err("routed_expert_ratio needs routed_group_steps=true (or routed_async_accum=true; the ratio is counted in grouped steps)",
+                       "routed_expert_ratio 는 routed_group_steps=true 또는 routed_async_accum=true 와 함께만 쓸 수 있습니다(비율을 묶음 스텝으로 셉니다)")
 
     raw_cap = kw.get("routed_expert_cap")
     cap_tokens: List[str] = []  # the same token rules as routed_expert_ratio: quotes stripped, str or list
@@ -331,6 +412,9 @@ def parse_config(kw: dict) -> RoutedLokrConfig:
                    f"routed_expert_cap={raw_cap!r}: 빈 값이 있습니다(예: '70,,70' 또는 끝의 쉼표)")
     cap_items = _csv_tuple(raw_cap, "routed_expert_cap")
     expert_cap: Optional[Tuple[int, ...]] = None
+    # routed_expert_cap_rows (needs routed_group_steps or routed_async_accum): row/image-unit cap per trainable expert
+    # (0 = no cap); converted to ceil(rows / group) windows so changing G_expert preserves image exposure per epoch.
+    expert_cap_rows: Optional[Tuple[int, ...]] = None
     if cap_items is not None and not (len(cap_items) == 1 and cap_items[0].lower() == "none"):
         try:
             expert_cap = tuple(int(s) for s in cap_items)
@@ -342,9 +426,47 @@ def parse_config(kw: dict) -> RoutedLokrConfig:
                        f"routed_expert_cap={list(expert_cap)}: 모든 값은 0 이상이어야 합니다(0 = 상한 없음)")
         if not any(expert_cap):
             expert_cap = None  # all 0: no cap anywhere, the same as leaving the key out (also without group steps)
-        elif not group_steps:
-            raise _err("routed_expert_cap needs routed_group_steps=true (the cap is counted in grouped steps)",
-                       "routed_expert_cap 는 routed_group_steps=true 와 함께만 쓸 수 있습니다(상한을 묶음 스텝으로 셉니다)")
+        elif not (group_steps or async_accum):
+            raise _err("routed_expert_cap needs routed_group_steps=true (or routed_async_accum=true; the cap is counted in grouped steps)",
+                       "routed_expert_cap 는 routed_group_steps=true 또는 routed_async_accum=true 와 함께만 쓸 수 있습니다(상한을 묶음 스텝으로 셉니다)")
+
+    raw_cap_rows = kw.get("routed_expert_cap_rows")
+    cap_rows_tokens: List[str] = []
+    if isinstance(raw_cap_rows, str):
+        text = raw_cap_rows.strip()
+        if (text.startswith("[") and text.endswith("]")) or (text.startswith("(") and text.endswith(")")):
+            text = text[1:-1]
+        if text.strip() and text.strip().lower() != "none":
+            cap_rows_tokens = [s.strip().strip("'\"") for s in text.split(",")]
+    elif isinstance(raw_cap_rows, (list, tuple)):
+        cap_rows_tokens = [str(s).strip().strip("'\"") for s in raw_cap_rows]
+    if any(not t for t in cap_rows_tokens):
+        raise _err(f"routed_expert_cap_rows={raw_cap_rows!r}: an empty value (e.g. '700,,700' or a trailing comma)",
+                   f"routed_expert_cap_rows={raw_cap_rows!r}: 빈 값이 있습니다(예: '700,,700' 또는 끝의 쉼표)")
+    cap_rows_items = _csv_tuple(raw_cap_rows, "routed_expert_cap_rows")
+    expert_cap_rows: Optional[Tuple[int, ...]] = None
+    if cap_rows_items is not None and not (len(cap_rows_items) == 1 and cap_rows_items[0].lower() == "none"):
+        try:
+            expert_cap_rows = tuple(int(s) for s in cap_rows_items)
+        except ValueError:
+            raise _err(f"routed_expert_cap_rows={raw_cap_rows!r}: expected comma-separated whole numbers (0 = no cap)",
+                       f"routed_expert_cap_rows={raw_cap_rows!r}: 쉼표로 구분된 정수여야 합니다(0 = 상한 없음)") from None
+        if any(c < 0 for c in expert_cap_rows):
+            raise _err(f"routed_expert_cap_rows={list(expert_cap_rows)}: every value must be >= 0 (0 = no cap)",
+                       f"routed_expert_cap_rows={list(expert_cap_rows)}: 모든 값은 0 이상이어야 합니다(0 = 상한 없음)")
+        if not any(expert_cap_rows):
+            expert_cap_rows = None
+        else:
+            if not (group_steps or async_accum):
+                raise _err(
+                    "routed_expert_cap_rows needs routed_group_steps=true (or routed_async_accum=true)",
+                    "routed_expert_cap_rows 는 routed_group_steps=true 또는 routed_async_accum=true 와 함께만 쓸 수 있습니다",
+                )
+            if expert_cap is not None:
+                raise _err(
+                    "specify at most one of routed_expert_cap (windows) and routed_expert_cap_rows (rows/images)",
+                    "routed_expert_cap(묶음 수) 과 routed_expert_cap_rows(장수) 는 둘 중 하나만 지정할 수 있습니다",
+                )
 
     values: Dict[str, Any] = dict(
         triggers=triggers,
@@ -374,6 +496,13 @@ def parse_config(kw: dict) -> RoutedLokrConfig:
         group_steps=group_steps,
         expert_ratio=expert_ratio,
         expert_cap=expert_cap,
+        expert_cap_rows=expert_cap_rows,
+        async_accum=async_accum,
+        shared_accum=shared_accum,
+        expert_accum=expert_accum,
+        shared_freeze_steps=int(shared_freeze_steps),
+        shared_freeze_epoch=int(shared_freeze_epoch),
+        local_warmup_steps=int(local_warmup_steps),
     )
     if parent_path:
         from library import routed_lokr_append
@@ -398,6 +527,15 @@ def parse_config(kw: dict) -> RoutedLokrConfig:
                        f" expert {trainable}" + (" (append mode: the parent's frozen experts are not counted)"
                                                   if values.get("frozen_experts") else ""),
                        f"routed_expert_cap 의 값 개수({len(expert_cap)})가 학습하는 전문가 수({len(trainable)},"
+                       f" {trainable})와 다릅니다" + (" (추가 학습: 얼린 부모 전문가는 세지 않음)"
+                                                   if values.get("frozen_experts") else ""))
+    if expert_cap_rows is not None:
+        trainable = list(values["triggers"][int(values.get("frozen_experts", 0) or 0):])
+        if len(expert_cap_rows) != len(trainable):
+            raise _err(f"routed_expert_cap_rows has {len(expert_cap_rows)} values, expected {len(trainable)}: one per trainable"
+                       f" expert {trainable}" + (" (append mode: the parent's frozen experts are not counted)"
+                                                  if values.get("frozen_experts") else ""),
+                       f"routed_expert_cap_rows 의 값 개수({len(expert_cap_rows)})가 학습하는 전문가 수({len(trainable)},"
                        f" {trainable})와 다릅니다" + (" (추가 학습: 얼린 부모 전문가는 세지 않음)"
                                                    if values.get("frozen_experts") else ""))
     return RoutedLokrConfig(**values)
@@ -885,6 +1023,7 @@ def _define_module():
                 self.expert_dora_delta = None
 
             self._warned_no_route = False
+            self._shared_frozen_runtime = False
             self._register_state_dict_hook(_state_dict_pack_expert_dora)
             self._register_load_state_dict_pre_hook(_load_state_dict_unpack_expert_dora, with_module=True)
 
@@ -982,7 +1121,12 @@ def _define_module():
                 groups.setdefault(int(e), []).append(row)
 
             # Build shared delta once across all active expert groups in this mixed batch
-            delta_s = self.shared.delta_weight()
+            no_shared_grad = self._shared_frozen_runtime or not any(p.requires_grad for p in self.shared.parameters())
+            if no_shared_grad:
+                with torch.no_grad():
+                    delta_s = self.shared.delta_weight()
+            else:
+                delta_s = self.shared.delta_weight()
             outs: List[torch.Tensor] = []
             order: List[int] = []
             for e, rows in groups.items():
@@ -1017,20 +1161,25 @@ def _define_module():
                     f" / 전문가 번호 {expert_id} 가 허용 범위 [-1, {self.num_experts - 1}] 밖입니다"
                 )
             expert_only = expert_id >= 0 and self._expert_only()
+            no_shared_grad = (
+                expert_only
+                or self._shared_frozen_runtime
+                or not any(p.requires_grad for p in self.shared.parameters())
+            )
             if delta_s is None:
-                if expert_only:
-                    # routed_expert_ratio boost window: the shared branch takes part in the forward without a graph
-                    # (grad stays None); the expert and its expert_dora_delta train as usual
+                if no_shared_grad:
+                    # boost window or frozen shared branch: shared participates in forward without building an autograd
+                    # graph (grad stays None, zero persistent VRAM cache); the active expert trains as usual
                     with torch.no_grad():
                         delta_s = self.shared.delta_weight()
                 else:
                     delta_s = self.shared.delta_weight()
-            elif expert_only:
+            elif no_shared_grad:
                 delta_s = delta_s.detach()
             delta_e = self.experts[expert_id].delta_weight() if expert_id >= 0 else None
             m_s = self.dora_scale if self.wd else None
-            if expert_only and m_s is not None:
-                m_s = m_s.detach()  # dora_scale: no gradient on a boost window either
+            if m_s is not None and (no_shared_grad or not m_s.requires_grad):
+                m_s = m_s.detach()  # dora_scale: no gradient on a boost window or when shared is frozen
             dm_e = (
                 self.expert_dora_delta[expert_id]
                 if (self.wd and self.expert_dora_delta is not None and expert_id >= 0)
@@ -1193,3 +1342,104 @@ def size_summary(modules: Sequence[nn.Module]) -> dict:
 
 def as_dict(cfg: RoutedLokrConfig) -> dict:
     return asdict(cfg)
+
+
+# ======================================================================================================================
+# runtime shared freeze & exact branch Frobenius norms (routed_async_accum / routed_shared_freeze_*)
+# ======================================================================================================================
+
+
+def freeze_shared_branch(modules: Sequence[nn.Module]) -> int:
+    """Freeze `m.shared` and `m.dora_scale` in-place across all RoutedLokrModules (`requires_grad_(False)`, `.grad = None`,
+    `_shared_frozen_runtime = True`) without allocating any merged weight cache (+0 B VRAM). Returns the number of
+    parameter tensors transitioned from requires_grad=True to False."""
+    frozen = 0
+    for m in modules:
+        m._shared_frozen_runtime = True
+        for p in m.shared.parameters():
+            if p.requires_grad:
+                frozen += 1
+            p.requires_grad_(False)
+            p.grad = None
+        if getattr(m, "dora_scale", None) is not None:
+            if m.dora_scale.requires_grad:
+                frozen += 1
+            m.dora_scale.requires_grad_(False)
+            m.dora_scale.grad = None
+    return frozen
+
+
+def refreeze_runtime_shared(modules: Sequence[nn.Module]) -> int:
+    """Re-apply `requires_grad_(False)` on any RoutedLokrModule already frozen via `freeze_shared_branch`, guarding
+    against LycorisNetwork.requires_grad_(True) calls."""
+    refrozen = 0
+    for m in modules:
+        if not getattr(m, "_shared_frozen_runtime", False):
+            continue
+        for p in m.shared.parameters():
+            if p.requires_grad:
+                refrozen += 1
+            p.requires_grad_(False)
+            p.grad = None
+        if getattr(m, "dora_scale", None) is not None:
+            if m.dora_scale.requires_grad:
+                refrozen += 1
+            m.dora_scale.requires_grad_(False)
+            m.dora_scale.grad = None
+    return refrozen
+
+
+def is_shared_frozen(modules: Sequence[nn.Module]) -> bool:
+    """True when `modules` is non-empty and every module's shared branch (and dora_scale, if present) is frozen."""
+    if not modules:
+        return False
+    for m in modules:
+        if getattr(m, "_shared_frozen_runtime", False):
+            continue
+        if any(p.requires_grad for p in m.shared.parameters()):
+            return False
+        if getattr(m, "dora_scale", None) is not None and m.dora_scale.requires_grad:
+            return False
+    return True
+
+
+def _branch_delta_sq_norm(branch: nn.Module) -> float:
+    """Exact ||delta_weight||_F^2 in fp32 without materializing the [out, in] matrix:
+      - LoKr: ||s * (w1 (x) w2)||_F^2 = s^2 * ||w1||_F^2 * ||w2||_F^2
+      - LoRA: ||s * (U @ D)||_F^2     = s^2 * tr((U^T U) (D D^T))"""
+    if isinstance(branch, SharedLokrBranch):
+        w1, w2 = branch.factors()
+        n1 = float(w1.detach().float().pow(2).sum().item())
+        n2 = float(w2.detach().float().pow(2).sum().item())
+        s = float(branch.scale)
+        return (s * s) * n1 * n2
+    if isinstance(branch, LoraExpert):
+        u = branch.lora_up.weight.detach().float()
+        d = branch.lora_down.weight.detach().float()
+        utu = u.transpose(0, 1) @ u
+        ddt = d @ d.transpose(0, 1)
+        s = float(branch.scale)
+        return (s * s) * max(0.0, float((utu * ddt).sum().item()))
+    delta = branch.delta_weight().detach().float()
+    return float(delta.pow(2).sum().item())
+
+
+@torch.no_grad()
+def branch_norms_summary(modules: Sequence[nn.Module]) -> Dict[str, float]:
+    """Global Frobenius norms sqrt(sum_m ||dW_m||_F^2) for `shared` and each built expert `expert_0..K-1`."""
+    if not modules:
+        return {}
+    sq_shared = 0.0
+    num_experts = int(modules[0].num_experts)
+    sq_experts: Dict[int, float] = {
+        e: 0.0 for e in range(num_experts) if not is_parent_stub(modules[0].experts[e])
+    }
+    for m in modules:
+        sq_shared += _branch_delta_sq_norm(m.shared)
+        for e in sq_experts:
+            if not is_parent_stub(m.experts[e]):
+                sq_experts[e] += _branch_delta_sq_norm(m.experts[e])
+    out: Dict[str, float] = {"shared": math.sqrt(max(0.0, sq_shared))}
+    for e in sorted(sq_experts):
+        out[f"expert_{e}"] = math.sqrt(max(0.0, sq_experts[e]))
+    return out

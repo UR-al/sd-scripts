@@ -91,6 +91,20 @@ def round_half_up(x: Any) -> int:
     return int(math.floor(_fraction(x) + Fraction(1, 2)))
 
 
+def effective_expert_cap(cfg: Any, group: int) -> Optional[Tuple[int, ...]]:
+    """Effective window cap per trainable expert: converts routed_expert_cap_rows (images) -> ceil(rows / group)
+    windows when set, otherwise returns routed_expert_cap."""
+    G = int(group)
+    cap_rows = getattr(cfg, "expert_cap_rows", None)
+    if cap_rows is not None:
+        if G < 1:
+            raise _err(f"gradient_accumulation_steps must be >= 1, got {G}",
+                       f"gradient_accumulation_steps 는 1 이상이어야 합니다({G})")
+        converted = tuple(0 if int(r) <= 0 else -(-int(r) // G) for r in cap_rows)
+        return converted if any(converted) else None
+    return getattr(cfg, "expert_cap", None)
+
+
 def cap_by_route(cap: Optional[Sequence[int]], trainable: Sequence[int]) -> Dict[int, int]:
     """routed_expert_cap as {expert: C} for the capped experts (`cap[i]` belongs to expert `trainable[i]`, 0 = none)."""
     if cap is None:
@@ -490,7 +504,14 @@ def summary_lines(counts: Mapping[int, RouteCount], cfg: Any, group: int) -> Lis
             "  on a boost step the LR scheduler advances like on any step and max_grad_norm clips the expert gradient"
             " alone / 부스트 스텝도 LR 스케줄러는 한 스텝 진행하고, max_grad_norm 은 전문가 기울기만으로 자릅니다"
         )
-    if getattr(cfg, "expert_cap", None) is not None:
+    if getattr(cfg, "expert_cap_rows", None) is not None:
+        eff = effective_expert_cap(cfg, G) or ()
+        lines.append(
+            f"routed_expert_cap_rows: {','.join(str(int(c)) for c in cfg.expert_cap_rows)} rows (0 = no cap ->"
+            f" {','.join(str(int(w)) for w in eff)} windows at G={G}); a capped expert trains on a rotating subset"
+            " of its rows each epoch / 장수 기준 상한: 에폭마다 행을 돌아가며 일부만 씁니다"
+        )
+    elif getattr(cfg, "expert_cap", None) is not None:
         lines.append(
             f"routed_expert_cap: {','.join(str(int(c)) for c in cfg.expert_cap)} (0 = no cap); a capped expert trains on"
             " a rotating subset of its rows each epoch / 상한 걸린 전문가는 에폭마다 행을 돌아가며 일부만 씁니다"
@@ -531,8 +552,11 @@ def metadata(counts: Mapping[int, RouteCount], cfg: Any, group: int, seed: Optio
         for r, c in counts.items()
     }
     info: Dict[str, Any] = {"group": int(group), "steps_per_epoch": steps_per_epoch(counts)}
-    if getattr(cfg, "expert_cap", None) is not None:
-        info["expert_cap"] = [int(c) for c in cfg.expert_cap]
+    if getattr(cfg, "expert_cap_rows", None) is not None:
+        info["expert_cap_rows"] = [int(c) for c in cfg.expert_cap_rows]
+    eff_cap = effective_expert_cap(cfg, group)
+    if eff_cap is not None:
+        info["expert_cap"] = [int(c) for c in eff_cap]
     if seed is not None:
         info["seed"] = int(seed)  # the window order is planned from it
     info["routes"] = windows
@@ -559,7 +583,7 @@ class RoutedWindowSampler(torch.utils.data.Sampler):
         self.seed = int(seed or 0)
         self.epoch_value = epoch_value
         self.ratio = getattr(cfg, "expert_ratio", None)
-        self.cap = getattr(cfg, "expert_cap", None)
+        self.cap = effective_expert_cap(cfg, self.group)
         self.trainable = tuple(cfg.trainable_experts)
         if epoch_value is not None and hasattr(dataset_group, "attach_epoch_value"):
             dataset_group.attach_epoch_value(epoch_value)  # the trainer attaches the same Value; the fetch syncs to it

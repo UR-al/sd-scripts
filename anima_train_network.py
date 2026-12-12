@@ -1476,37 +1476,61 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
             logger.warning("--anima_block_compile with --split_attn: the per-row slice by the seqlens tensor is a graph break"
                            " inside every attention call (the Blocks still run, in pieces); attn_mode torch without"
                            " split_attn compiles whole")
+        rcfg = getattr(self, "_routed_lokr_cfg", None)
+        rcounts = getattr(self, "_routed_group_counts", None)
+        effective_recompile_limit = int(args.anima_block_compile_recompile_limit)
+        _routed_compile_msg = None
+        _routed_compile_warn = False
+        if rcfg is not None and rcounts and (getattr(rcfg, "group_steps", False) or getattr(rcfg, "async_accum", False)):
+            from library import routed_async_accum, routed_group_steps
+
+            if getattr(rcfg, "async_accum", False) or routed_async_accum.has_shared_freeze(rcfg):
+                variants = routed_async_accum.compile_variants(rcounts, rcfg)
+                mode_tag = "routed_async_accum" if getattr(rcfg, "async_accum", False) else "routed_group_steps+freeze"
+                graphs = 2 * variants * (3 if args.gradient_checkpointing else 1) * max(1, len(bands or ()))
+                if graphs > effective_recompile_limit:
+                    logger.info(
+                        f"{mode_tag}: auto-raising block-compile recompile_limit from {effective_recompile_limit} to"
+                        f" {graphs} to cover Phase 1 + Phase 2 frozen-shared route variants / 1단계+2단계 라우트"
+                        f" 그래프를 수용하도록 recompile_limit 을 {effective_recompile_limit} -> {graphs} 로 상향합니다"
+                    )
+                    effective_recompile_limit = graphs
+                _routed_compile_msg = (
+                    f"{mode_tag}: {variants} route variants x {max(1, len(bands or ()))} bands -> up to {graphs} graphs"
+                    f" per Block (recompile_limit {effective_recompile_limit}) / 라우트 변형 {variants}개 x 밴드"
+                    f" {max(1, len(bands or ()))}개 -> 블록당 최대 {graphs}개 그래프(recompile_limit {effective_recompile_limit})"
+                )
+            else:
+                # graphs per Block: 2 (Block 0's bf16 input vs the fp32 residual) x route variants x checkpointing regimes
+                # x bands (the --anima_block_compile_recompile_limit help)
+                variants = routed_group_steps.compile_variants(rcounts, rcfg)
+                graphs = 2 * variants * (3 if args.gradient_checkpointing else 1) * max(1, len(bands or ()))
+                _routed_compile_msg = (
+                    f"routed_group_steps: {variants} route variants x {max(1, len(bands or ()))} bands -> up to {graphs} graphs"
+                    f" per Block (recompile_limit {effective_recompile_limit}) / 라우트 변형 {variants}개 x 밴드"
+                    f" {max(1, len(bands or ()))}개 -> 블록당 최대 {graphs}개 그래프(recompile_limit {effective_recompile_limit})"
+                )
+                _routed_compile_warn = graphs > effective_recompile_limit
+
         state = anima_block_compile.compile_blocks(
             anima,
             bands=bands,
             backend=args.anima_block_compile_backend,
             mode=args.anima_block_compile_mode,
             dynamic=args.anima_block_compile_dynamic,
-            recompile_limit=int(args.anima_block_compile_recompile_limit),
+            recompile_limit=effective_recompile_limit,
             soft_marks=True if getattr(args, "anima_block_compile_soft_marks", False) else None,
             skip_call=skip,
             stream_fp32=bool(getattr(args, "anima_stream_fp32", False)),
         )
         anima_block_compile.apply_activation_memory_budget(float(args.anima_activation_memory_budget),
                                                            bool(args.gradient_checkpointing))
-        rcfg = getattr(self, "_routed_lokr_cfg", None)
-        rcounts = getattr(self, "_routed_group_counts", None)
-        if rcfg is not None and getattr(rcfg, "group_steps", False) and rcounts:
-            from library import routed_group_steps
-
-            # graphs per Block: 2 (Block 0's bf16 input vs the fp32 residual) x route variants x checkpointing regimes
-            # x bands (the --anima_block_compile_recompile_limit help)
-            variants = routed_group_steps.compile_variants(rcounts, rcfg)
-            graphs = 2 * variants * (3 if args.gradient_checkpointing else 1) * max(1, len(bands or ()))
-            limit = int(args.anima_block_compile_recompile_limit)
-            msg = (f"routed_group_steps: {variants} route variants x {max(1, len(bands or ()))} bands -> up to {graphs} graphs"
-                   f" per Block (recompile_limit {limit}) / 라우트 변형 {variants}개 x 밴드 {max(1, len(bands or ()))}개 ->"
-                   f" 블록당 최대 {graphs}개 그래프(recompile_limit {limit})")
-            if graphs > limit:
-                logger.warning(msg + "; past the limit dynamo runs the Blocks eager: raise"
+        if _routed_compile_msg is not None:
+            if _routed_compile_warn:
+                logger.warning(_routed_compile_msg + "; past the limit dynamo runs the Blocks eager: raise"
                                " --anima_block_compile_recompile_limit / 한도를 넘으면 블록이 eager 로 돕니다")
             else:
-                logger.info(msg)
+                logger.info(_routed_compile_msg)
         accelerator.print(
             f"block compile: {len(anima.blocks)} Blocks compiled per call (backend {args.anima_block_compile_backend},"
             f" mode {args.anima_block_compile_mode or 'default'}, {args.anima_block_compile_dynamic} bands"

@@ -69,6 +69,11 @@ def read_routed_metadata(path: str) -> Tuple[Dict[str, str], Dict[str, Any]]:
     if rc.get("version") != rl.FORMAT_VERSION:
         raise rl._err(f"routed_parent={path!r}: format version {rc.get('version')!r}, expected {rl.FORMAT_VERSION}",
                       f"routed_parent={path!r}: 형식 버전 {rc.get('version')!r} (필요 {rl.FORMAT_VERSION})")
+    if rc.get("packed"):
+        raise rl._err(f"routed_parent={path!r} is a packed file (tools/routed_lokr_pack.py): its shared branch is zero, "
+                      "not a trained parent; append on top of a routed file the trainer wrote",
+                      f"routed_parent={path!r} 는 따로 구운 LoRA 를 묶은 파일(tools/routed_lokr_pack.py)이라 공통이 0 이고 "
+                      "학습된 부모가 아닙니다; 학습기로 학습한 routed 파일 위에 추가하세요")
     triggers = rc.get("triggers")
     if not isinstance(triggers, list) or not triggers or not all(isinstance(t, str) and t for t in triggers):
         raise rl._err(f"routed_parent={path!r}: no trigger list in the metadata",
@@ -150,9 +155,9 @@ _EXPLICIT_KEYS: Dict[str, Tuple[str, ...]] = {
     "axis": ("routed_axis",),
     "artist": ("routed_artist",),
     "strip_trigger": ("routed_strip_trigger",),
-    "shared_factor": ("shared_factor", "factor"),
-    "shared_full_matrix": ("shared_full_matrix", "full_matrix"),
-    "shared_decompose_both": ("shared_decompose_both", "decompose_both"),
+    "shared_factor": ("shared_factor",),
+    "shared_full_matrix": ("shared_full_matrix",),
+    "shared_decompose_both": ("shared_decompose_both",),
     "shared_dim": ("shared_dim",),
     "shared_alpha": ("shared_alpha",),
     "expert_algo": ("expert_algo",),
@@ -198,6 +203,22 @@ def merge_parent_config(kw: dict, values: Dict[str, Any], parent_path: str, labe
             elif own != pval:
                 conflicts.append(f"{field}={own!r} (parent {pval!r})")
         out[field] = pval
+    for generic_key, field in (
+        ("factor", "shared_factor"),
+        ("full_matrix", "shared_full_matrix"),
+        ("decompose_both", "shared_decompose_both"),
+    ):
+        if (
+            generic_key in kw
+            and not _explicit(kw, field)
+            and field in structure
+            and values.get(field) != structure[field]
+        ):
+            rl.logger.info(
+                f"routed_parent: ignoring generic {generic_key}={kw[generic_key]!r} in favor of parent's frozen"
+                f" {field}={structure[field]!r} / 부모의 동결 {field}={structure[field]!r} 를 그대로 유지하고 일반"
+                f" {generic_key}={kw[generic_key]!r} 는 무시합니다"
+            )
     if conflicts:
         raise rl._err(
             f"network_args disagree with routed_parent {parent_path!r}: {', '.join(conflicts)}; the new experts must have"

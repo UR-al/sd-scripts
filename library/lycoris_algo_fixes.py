@@ -4129,6 +4129,7 @@ def after_network_created(network, args, logger=logger) -> None:
                     lora.set_stage(lora.tsm_stage)  # kohya.py:1475/:1650 unfroze the stage-2 experts
             _freeze_unused_ralora_dense(loras_)
             refreeze_routed_parent(network)  # routed_parent: kohya.py:1475/:1650 unfroze the parent's shared/m_S
+            refreeze_routed_runtime_shared(network)  # routed_shared_freeze_*: keep runtime-frozen shared/m_S frozen
         return result
 
     network.save_weights = save_weights
@@ -4310,10 +4311,19 @@ def _split_routed_optimizer_groups(
 
 
 def _register_expert_only_step_freeze(rl_mods) -> None:
-    """routed_expert_ratio: an expert-only (boost) step leaves every shared / dora_scale grad None; registering them
-    with the routed step hooks keeps `group['step']` of unet_shared / unet_shared_dora frozen in that step (CAME counts
-    the step before it skips None grads). Without routed_expert_ratio nothing is registered (behaviour unchanged)."""
-    if not rl_mods or not getattr(rl_mods[0].cfg, "expert_ratio", None):
+    """Register `m.shared` and `m.dora_scale` with `_ensure_routed_step_hooks` whenever an optimizer step can skip the
+    shared groups (`routed_expert_ratio`, `routed_async_accum`, or `routed_shared_freeze_steps/epoch`), so CAME's
+    `group['step']` on `unet_shared` / `unet_shared_dora` stays frozen whenever all shared grads are None."""
+    if not rl_mods:
+        return
+    rcfg = rl_mods[0].cfg
+    need_shared_hook = bool(
+        getattr(rcfg, "expert_ratio", None)
+        or getattr(rcfg, "async_accum", False)
+        or int(getattr(rcfg, "shared_freeze_steps", 0) or 0) > 0
+        or int(getattr(rcfg, "shared_freeze_epoch", 0) or 0) > 0
+    )
+    if not need_shared_hook:
         return
     for m in rl_mods:
         for p in m.shared.parameters():
@@ -4356,14 +4366,24 @@ def _after_routed_lokr_created(network, args, cfg: dict, logger=logger) -> None:
         f" ~{summ['file_fp16_gib']:.2f} GiB fp16 file); compiled rebuild"
         f" {'on' if routed_lokr._ROUTED_REBUILD.enabled else 'off'}"
     )
-    if c.expert_ratio is not None:
+    if (
+        c.expert_ratio is not None
+        or getattr(c, "async_accum", False)
+        or int(getattr(c, "shared_freeze_steps", 0) or 0) > 0
+        or int(getattr(c, "shared_freeze_epoch", 0) or 0) > 0
+    ):
         others = sorted({type(m).__name__ for m in _all_loras(network) if not routed_lokr.is_routed_lokr(m)})
         if others:
-            # e.g. train_norm=True / module_algo_map: boost windows would still train them (no route, no freeze)
+            # e.g. train_norm=True / module_algo_map: boost / async / frozen-shared steps cannot hold them still
+            mode_name = (
+                "routed_async_accum"
+                if getattr(c, "async_accum", False)
+                else ("routed_expert_ratio" if c.expert_ratio is not None else "routed_shared_freeze")
+            )
             raise routed_lokr._err(
-                f"routed_expert_ratio: the network also has {others} modules, which boost windows cannot hold still"
+                f"{mode_name}: the network also has {others} modules, which selective steps cannot hold still"
                 " (set train_norm=False, no module_algo_map)",
-                f"routed_expert_ratio: 네트워크에 {others} 모듈도 있습니다. 부스트 묶음에서 고정할 수 없습니다"
+                f"{mode_name}: 네트워크에 {others} 모듈도 있습니다. 선택적 스텝에서 고정할 수 없습니다"
                 "(train_norm=False, module_algo_map 없이)",
             )
     if c.parent_path:
@@ -4386,6 +4406,18 @@ def refreeze_routed_parent(network) -> int:
     from library import routed_lokr_append
 
     return routed_lokr_append.refreeze(_routed_lokr_modules(network))
+
+
+def refreeze_routed_runtime_shared(network) -> int:
+    """routed_shared_freeze_*: requires_grad False again on runtime-frozen shared / m_S tensors."""
+    if network is None:
+        return 0
+    mods = _routed_lokr_modules(network)
+    if not mods:
+        return 0
+    from library import routed_lokr
+
+    return routed_lokr.refreeze_runtime_shared(mods)
 
 
 def check_routed_parent_after_backward(network, logger=logger) -> None:
@@ -5182,6 +5214,17 @@ def check_routed_lokr_args(args) -> None:
     if getattr(args, "network_train_text_encoder_only", False):
         refuse("text-encoder-only training is not supported",
                "텍스트 인코더 단독 학습은 지원하지 않습니다")
+    if int(getattr(cfg, "local_warmup_steps", 0) or 0) > 0:
+        gw = getattr(args, "lr_warmup_steps", 0) or 0
+        try:
+            has_gw = float(gw) > 0.0
+        except (TypeError, ValueError):
+            has_gw = True
+        if has_gw:
+            refuse(f"routed_local_warmup_steps={cfg.local_warmup_steps} cannot be combined with --lr_warmup_steps={gw}"
+                   " (set lr_warmup_steps=0 to avoid double warmup)",
+                   f"routed_local_warmup_steps={cfg.local_warmup_steps} 는 --lr_warmup_steps={gw} 와 함께 쓸 수 없습니다"
+                   "(이중 워밍업 방지를 위해 lr_warmup_steps=0 으로 설정하세요)")
     if int(getattr(cfg, "frozen_experts", 0) or 0):
         # routed_parent: the parent experts are not loaded, so a sample prompt with their trigger cannot be rendered;
         # refuse before the model loads instead of at the first sample
