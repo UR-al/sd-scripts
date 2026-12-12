@@ -903,7 +903,7 @@ def sample_images(accelerator, args, epoch, steps, dit, vae, sample_prompts_te_o
             logger.info(f"  --moss_ckpt_nograd_merged: released {freed / 2**30:.2f} GiB of cached merged LoKr weights for"
                         " the sample round")
     dit.switch_block_swap_for_inference()
-    prompts = train_util.load_prompts(args.sample_prompts)
+    prompts = train_util.get_sample_prompts(args)
     save_dir = os.path.join(args.output_dir, "sample")
     os.makedirs(save_dir, exist_ok=True)
     skip = [int(x) for x in str(args.moss_sample_uncond_skip_layers or "").replace(",", " ").split()]
@@ -977,4 +977,6 @@ def _decode_and_save(accelerator, args, vae, save_dir, prompt_dict, epoch, steps
     seed_suffix = "" if seed is None else f"_{seed}"
     index = prompt_dict.get("enum", 0)
     name = f"{'' if args.output_name is None else args.output_name + '_'}{num_suffix}_{index:02d}_{ts}{seed_suffix}.png"
-    image.save(os.path.join(save_dir, name))
+    out_path = os.path.join(save_dir, name)
+    image.save(out_path)
+    train_util.notify_sample_saved(out_path)

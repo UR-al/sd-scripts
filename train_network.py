@@ -1,4 +1,5 @@
 import gc
+import contextlib
 import importlib
 import argparse
 import math
@@ -37,6 +38,7 @@ from library import hf_token_loss
 from library.strategy_sdxl import SdxlTextEncodingStrategy
 
 import library.train_util as train_util
+import library.run_control as run_control
 from library.train_util import DreamBoothDataset
 from library.focal_frequency_loss import FocalFrequencyLoss
 from library.patch_topology_loss import PatchTopologyLoss, extract_spatial_mask
@@ -175,6 +177,7 @@ def batch_one_noop_messages(args, rows_per_forward: int) -> List[str]:
 class NetworkTrainer:
     def __init__(self):
         self.precision_reporter = None
+        self.run_controller = run_control.RunController(None)  # disabled until train() creates the real one
         self.vae_scale_factor = 0.18215
         self.is_sdxl = False
         self.latent_shift = 0.0
@@ -546,6 +549,52 @@ class NetworkTrainer:
 
     def sample_images(self, accelerator, args, epoch, global_step, device, vae, tokenizers, text_encoder, unet):
         train_util.sample_images(accelerator, args, epoch, global_step, device, vae, tokenizers[0], text_encoder, unet)
+
+    # region pause (run control)
+
+    def verify_pause_supported(self, args: argparse.Namespace, accelerator: Accelerator) -> None:
+        """Raises ValueError with the reason if the training cannot be paused in this configuration."""
+        if getattr(self, "_replicas", None):
+            raise ValueError("pause is not supported in replica training (--replica_devices)")
+        if getattr(args, "deepspeed", False):
+            raise ValueError("pause is not supported with DeepSpeed")
+        if getattr(args, "use_ramtorch", False):
+            raise ValueError("pause is not supported with --use_ramtorch")
+        if getattr(self, "is_swapping_blocks", False) and getattr(args, "block_swap_h2d_only", False):
+            raise ValueError("pause is not supported with --block_swap_h2d_only yet")
+
+    def offload_models_for_pause(self, args: argparse.Namespace, accelerator: Accelerator, unet, text_encoders, vae) -> list:
+        """Move the base models from the accelerator device to CPU to free VRAM while the training is paused."""
+        restore_info = []
+        unet_model = accelerator.unwrap_model(unet)
+        if getattr(self, "is_swapping_blocks", False):
+            unet_model.to("cpu")
+            restore_info.append(("block_swap", unet_model, accelerator.device))
+            models = []
+        else:
+            models = [unet_model]
+        models += [accelerator.unwrap_model(t_enc) for t_enc in text_encoders if t_enc is not None]
+        if vae is not None:
+            models.append(vae)
+
+        for model in models:
+            param = next(model.parameters(), None)
+            if param is None or param.device.type not in ("cuda", "xpu", "mps"):
+                continue  # already on CPU (or not a real device)
+            device = param.device
+            model.to("cpu")
+            restore_info.append(("to", model, device))
+        return restore_info
+
+    def restore_models_after_pause(self, args: argparse.Namespace, accelerator: Accelerator, restore_info: list) -> None:
+        for kind, model, device in restore_info:
+            if kind == "block_swap":
+                model.move_to_device_except_swap_blocks(device)
+                model.prepare_block_swap_before_forward()
+            else:
+                model.to(device)
+
+    # endregion
 
     # region SD/SDXL
 
@@ -1846,6 +1895,8 @@ class NetworkTrainer:
             )
 
         loss = loss.mean(dim=list(range(1, loss.ndim)))  # mean over all dims except batch
+        if is_train:
+            self.run_controller.record_sample_losses(batch, timesteps, loss)  # before loss_weights and post_process_loss
 
         if is_train:
             loss_weights = batch["loss_weights"]  # 各sampleごとのweight
@@ -4201,14 +4252,37 @@ class NetworkTrainer:
                 unwrapped_nw.save_weights(ckpt_file, dtype_override or save_dtype, metadata_to_save)
             finally:
                 unwrapped_nw.train(was_training)
+            if dtype_override is None:
+                self.run_controller.record_checkpoint(ckpt_file, step=steps)
             if args.huggingface_repo_id is not None:
                 huggingface_util.upload(args, ckpt_file, "/" + ckpt_name, force_sync_upload=force_sync_upload)
+            return ckpt_file
 
         def remove_model(old_ckpt_name):
             old_ckpt_file = os.path.join(args.output_dir, old_ckpt_name)
             if os.path.exists(old_ckpt_file):
                 accelerator.print(f"removing old checkpoint: {old_ckpt_file}")
                 os.remove(old_ckpt_file)
+
+        # observation & control of the training from outside. no-op unless --run_control is specified
+        self.run_controller = run_control.create_run_controller(args, is_main_process)
+        if self.run_controller.enabled:
+            manifest = run_control.build_manifest(
+                args,
+                metadata,
+                training={
+                    "max_train_steps": args.max_train_steps,
+                    "num_train_epochs": num_train_epochs,
+                    "num_batches_per_epoch": len(train_dataloader),
+                    "gradient_accumulation_steps": args.gradient_accumulation_steps,
+                    "num_processes": accelerator.num_processes,
+                },
+            )
+            self.run_controller.start(manifest, max_train_steps=args.max_train_steps, num_train_epochs=num_train_epochs)
+        run_controller = self.run_controller
+        if accelerator.num_processes > 1:
+            # the commands would have to be synchronized between the processes
+            run_controller.disable_commands("commands are not supported in multi-process training")
 
         # if text_encoder is not needed for training, delete it to save memory.
         # TODO this can be automated after SDXL sample prompt cache is implemented
@@ -4267,7 +4341,8 @@ class NetworkTrainer:
                         accelerator.unwrap_model(t_enc).eval()
 
                 optimizer_eval_fn()
-                self.sample_images(accelerator, args, 0, global_step, accelerator.device, vae, tokenizers, text_encoder, unet)
+                with run_controller.watch_samples(step=global_step):
+                    self.sample_images(accelerator, args, 0, global_step, accelerator.device, vae, tokenizers, text_encoder, unet)
                 if train_util.sample_images_check(args, 0, global_step):
                     memlog.mark("after sampling", global_step)
                 if train_util.calculate_val_loss_check(args, global_step, 0, val_dataloader, train_dataloader):
@@ -4340,10 +4415,121 @@ class NetworkTrainer:
             bar_format="{desc}: {percentage:3.0f}%|{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}{postfix}]",
         )
 
+        # commands from outside (run control). Executed at optimizer step boundaries; sample/save run in eval mode.
+        @contextlib.contextmanager
+        def _command_eval_mode():
+            with torch.no_grad():
+                accelerator.unwrap_model(network).eval()
+                if args.gradient_checkpointing:
+                    accelerator.unwrap_model(unet).eval()
+                    for t_enc in text_encoders:
+                        accelerator.unwrap_model(t_enc).eval()
+                optimizer_eval_fn()
+                try:
+                    yield
+                finally:
+                    optimizer_train_fn()
+                    accelerator.unwrap_model(network).train()
+                    if args.gradient_checkpointing:
+                        accelerator.unwrap_model(unet).train()
+                        for t_enc in text_encoders:
+                            accelerator.unwrap_model(t_enc).train()
+
+        def command_sample(command: dict) -> dict:
+            try:
+                prompts = train_util.build_forced_prompts(
+                    args, command.get("prompts"), command.get("indices"), command.get("overrides")
+                )
+                cached_te_outputs = getattr(self, "sample_prompts_te_outputs", None)
+                if command.get("te_outputs") is not None:
+                    te_outputs_path = run_controller.resolve_command_data_path(command["te_outputs"])
+                    try:
+                        if not cached_te_outputs:
+                            raise ValueError(
+                                "text encoder outputs can be sent only when those of the prompt file are cached"
+                                " (--cache_text_encoder_outputs and --sample_prompts)"
+                            )
+                        te_outputs = train_util.load_prompt_te_outputs(te_outputs_path)
+                        train_util.verify_prompt_te_outputs(te_outputs, next(iter(cached_te_outputs.values())))
+                        for text, tensors in te_outputs.items():
+                            cached_te_outputs.setdefault(text, tensors)
+                    finally:
+                        if os.path.isfile(te_outputs_path):
+                            os.remove(te_outputs_path)
+                if cached_te_outputs is not None:
+                    train_util.verify_forced_prompts_are_cached(prompts, cached_te_outputs)
+            except (ValueError, OSError) as e:
+                raise run_control.CommandError(str(e))
+            with _command_eval_mode(), train_util.force_sample_prompts(prompts), train_util.collect_saved_samples() as saved:
+                self.sample_images(accelerator, args, None, global_step, accelerator.device, vae, tokenizers, text_encoder, unet)
+            progress_bar.unpause()
+            run_controller.record_samples(saved, step=global_step)
+            if len(saved) == 0:
+                raise run_control.CommandError("no image was generated. see the log of the training")
+            result = {"files": [os.path.abspath(path) for path in saved]}
+            if len(saved) < len(prompts):
+                result["warning"] = f"only {len(saved)} of {len(prompts)} images were generated. see the log of the training"
+            return result
+
+        def command_save(command: dict) -> dict:
+            ckpt_name = train_util.get_step_ckpt_name(args, "." + args.save_model_as, global_step)
+            with _command_eval_mode():
+                ckpt_file = save_model(ckpt_name, accelerator.unwrap_model(network), global_step, current_epoch.value)
+            return {"path": os.path.abspath(ckpt_file)}
+
+        def command_save_state(command: dict) -> dict:
+            state_dir = train_util.save_state_stepwise(args, accelerator, global_step)
+            run_controller.record_state(state_dir, step=global_step)
+            return {"path": os.path.abspath(state_dir)}
+
+        def command_stop(command: dict) -> dict:
+            result = {}
+            if command.get("save", True):
+                result["checkpoint"] = command_save(command)["path"]
+            if command.get("save_state", True):
+                result["state"] = command_save_state(command)["path"]
+            run_controller.request_stop()
+            return result
+
+        pause_restore_info = []
+
+        def command_pause(command: dict) -> dict:
+            nonlocal pause_restore_info
+            if run_controller.paused:
+                raise run_control.CommandError("the training is already paused")
+            try:
+                self.verify_pause_supported(args, accelerator)
+            except ValueError as e:
+                raise run_control.CommandError(str(e))
+            vram_before = run_controller.current_vram()
+            pause_restore_info = self.offload_models_for_pause(args, accelerator, unet, text_encoders, vae)
+            clean_memory_on_device(accelerator.device)
+            run_controller.set_paused(True, step=global_step)
+            return {"vram_before": vram_before, "vram_after": run_controller.current_vram()}
+
+        def command_resume(command: dict) -> dict:
+            nonlocal pause_restore_info
+            if not run_controller.paused:
+                raise run_control.CommandError("the training is not paused")
+            self.restore_models_after_pause(args, accelerator, pause_restore_info)
+            pause_restore_info = []
+            paused_sec = run_controller.set_paused(False, step=global_step)
+            return {"paused_sec": paused_sec}
+
+        command_handlers = {
+            "sample": command_sample,
+            "save": command_save,
+            "save_state": command_save_state,
+            "stop": command_stop,
+            "pause": command_pause,
+            "resume": command_resume,
+        }
+
         for epoch in range(epoch_to_start, num_train_epochs):
             current_epoch.value = epoch + 1
             timestep_presets.set_epoch(args, current_epoch.value)  # scale_resume: low-noise stage after max_train_epochs
             accelerator.print(f"\nepoch {current_epoch.value}/{num_train_epochs}\n")
+            run_controller.on_epoch_start(epoch=current_epoch.value)
 
             metadata["ss_epoch"] = str(current_epoch.value)
 
@@ -4396,6 +4582,7 @@ class NetworkTrainer:
                 if initial_step > 0:
                     initial_step -= 1
                     continue
+                run_controller.on_batch_fetched(micro_batch.sub_batches(batch)[0], global_step=global_step)
 
                 # Set adaptive update flag: stash tensors only on steps where Algorithm 2 will run
                 if self.adaptive_manager is not None:
@@ -4676,9 +4863,10 @@ class NetworkTrainer:
                                     accelerator.unwrap_model(t_enc).eval()
 
                             optimizer_eval_fn()
-                            self.sample_images(
-                                accelerator, args, None, global_step, accelerator.device, vae, tokenizers, text_encoder, unet
-                            )
+                            with run_controller.watch_samples(step=global_step):
+                                self.sample_images(
+                                    accelerator, args, None, global_step, accelerator.device, vae, tokenizers, text_encoder, unet
+                                )
                             if train_util.sample_images_check(args, None, global_step):
                                 memlog.mark("after sampling", global_step)
 
@@ -4718,7 +4906,8 @@ class NetworkTrainer:
                                         save_model(loss_weights_ckpt_name, accelerator.unwrap_model(edm2_model), global_step, epoch, dtype_override=torch.float32)
 
                                     if args.save_state:
-                                        train_util.save_and_remove_state_stepwise(args, accelerator, global_step)
+                                        state_dir = train_util.save_and_remove_state_stepwise(args, accelerator, global_step)
+                                        run_controller.record_state(state_dir, step=global_step)
                                         memlog.mark("after save_state", global_step)
 
                                     remove_step_no = train_util.get_remove_step_no(args, global_step)
@@ -4738,6 +4927,11 @@ class NetworkTrainer:
                                     accelerator.unwrap_model(t_enc).train()
                     else:
                         current_val_loss, average_val_loss, val_logs = None, None, None
+
+                    run_controller.process_commands(command_handlers, step=global_step)
+                    if run_controller.paused:
+                        run_controller.wait_while_paused(command_handlers, step=global_step)
+                        progress_bar.unpause()
 
                     # EDM2 graph generation - moved outside the sample/val/save conditional
                     if plot_edm2_loss_weighting_check(args, global_step):
@@ -4762,8 +4956,10 @@ class NetworkTrainer:
                     combined = {**max_mean_logs, "avr_loss": f"{avr_loss:.4f}"}
                     progress_bar.set_postfix_str(f"{rate_tracker.display_rate}, " + ", ".join(f"{k}={v}" for k, v in combined.items()))
 
-                    if is_tracking:
-                        current_global_step_loss = (current_global_step_loss / accumulation_counter)
+                    step_loss_val = current_global_step_loss / accumulation_counter
+                    step_logs = None
+                    if is_tracking or run_controller.enabled:
+                        current_global_step_loss = step_loss_val
                         if args.edm2_loss_weighting:
                             current_global_step_loss_scaled = (current_global_step_loss_scaled / accumulation_counter)
                             average_loss_scaled: float = loss_scaled_recorder.average
@@ -4775,7 +4971,7 @@ class NetworkTrainer:
                             current_global_step_loss_edm2 = None
                             average_loss_edm2 = None
 
-                        logs = self.generate_step_logs(
+                        step_logs = self.generate_step_logs(
                             args,
                             current_global_step_loss,
                             avr_loss,
@@ -4805,8 +5001,10 @@ class NetworkTrainer:
                             it_s=rate_tracker.it_per_sec,
                         )
                         if val_logs:
-                            logs.update(val_logs)
-                        accelerator.log(logs, step=global_step)
+                            step_logs.update(val_logs)
+                        if is_tracking:
+                            accelerator.log(step_logs, step=global_step)
+                    run_controller.on_step_end(global_step=global_step, loss=step_loss_val, average_loss=avr_loss, logs=step_logs)
                     current_global_step_loss = 0.0
                     if args.edm2_loss_weighting:
                         current_global_step_loss_scaled = 0.0
@@ -4828,8 +5026,11 @@ class NetworkTrainer:
                     accumulation_counter = 0
                     accumulated_samples = 0
 
-                if global_step >= args.max_train_steps:
+                if global_step >= args.max_train_steps or run_controller.stop_requested:
                     break
+
+            if run_controller.stop_requested:
+                break  # skip epoch-end saving/sampling when stopped by a command
 
             # END OF EPOCH
             self.on_epoch_end(args, accelerator, epoch, global_step)
@@ -4875,10 +5076,12 @@ class NetworkTrainer:
                                     remove_model(remove_loss_weights_ckpt_name)
 
                             if args.save_state:
-                                train_util.save_and_remove_state_on_epoch_end(args, accelerator, current_epoch.value)
+                                state_dir = train_util.save_and_remove_state_on_epoch_end(args, accelerator, current_epoch.value)
+                                run_controller.record_state(state_dir, step=global_step)
                                 memlog.mark("after save_state", global_step)
 
-                    self.sample_images(accelerator, args, current_epoch.value, global_step, accelerator.device, vae, tokenizers, text_encoder, unet)
+                    with run_controller.watch_samples(step=global_step):
+                        self.sample_images(accelerator, args, current_epoch.value, global_step, accelerator.device, vae, tokenizers, text_encoder, unet)
                     if train_util.sample_images_check(args, current_epoch.value, global_step):
                         memlog.mark("after sampling", global_step)
                     progress_bar.unpause()
@@ -4890,12 +5093,20 @@ class NetworkTrainer:
                             accelerator.unwrap_model(t_enc).train()
 
             # end of epoch
+            run_controller.on_epoch_end(global_step=global_step, average_loss=loss_recorder.average)
 
             # Release CUDA caching-allocator reserved memory accumulated during
             # this epoch (distinct bucket-shape pools from random-crop
             # training, validation, and sample-image generation).
             clean_memory_on_device(accelerator.device)
             memlog.mark("epoch end (cache released)", global_step)
+
+        if run_controller.stop_requested:
+            # stopped by a command. the model and the state were saved by the command with the name of the step
+            accelerator.end_training()
+            run_controller.finish("stopped")
+            logger.info(f"training is stopped by a command at step {global_step}")
+            return
 
         # metadata["ss_epoch"] = str(num_train_epochs)
         metadata["ss_training_finished_at"] = str(time.time())
@@ -4907,7 +5118,8 @@ class NetworkTrainer:
         optimizer_eval_fn()
 
         if is_main_process and (args.save_state or args.save_state_on_train_end):
-            train_util.save_state_on_train_end(args, accelerator)
+            state_dir = train_util.save_state_on_train_end(args, accelerator)
+            run_controller.record_state(state_dir, step=global_step)
 
         if is_main_process:
             ckpt_name = train_util.get_last_ckpt_name(args, "." + args.save_model_as)
@@ -4918,6 +5130,8 @@ class NetworkTrainer:
                 save_model(loss_weights_ckpt_name, accelerator.unwrap_model(edm2_model), global_step, num_train_epochs, force_sync_upload=True, dtype_override=torch.float32)
 
             logger.info("model saved.")
+
+        run_controller.finish()
 
 
 def setup_parser() -> argparse.ArgumentParser:

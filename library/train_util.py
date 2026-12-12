@@ -1055,6 +1055,7 @@ class BaseDataset(torch.utils.data.Dataset):
 
         self.image_data: Dict[str, ImageInfo] = {}
         self.image_to_subset: Dict[str, Union[DreamBoothSubset, FineTuningSubset]] = {}
+        self.dataset_index: Optional[int] = None  # index in the DatasetGroup, set by the group
         self.has_multiple_caption_candidates = False
 
         self.replacements = {}
@@ -1756,6 +1757,13 @@ class BaseDataset(torch.utils.data.Dataset):
     def register_image(self, info: ImageInfo, subset: BaseSubset):
         self.image_data[info.image_key] = info
         self.image_to_subset[info.image_key] = subset
+
+    def get_subset_index(self, subset) -> Optional[int]:
+        # by identity: subsets with the same settings are different subsets
+        for i, s in enumerate(self.subsets):
+            if s is subset:
+                return i
+        return None
 
     def get_subset_resolution(self, subset: BaseSubset) -> Tuple[int, int]:
         """Return the effective resolution for a subset."""
@@ -2821,10 +2829,12 @@ class BaseDataset(torch.utils.data.Dataset):
         route_expert_ids = []
         inpainting_masks = []
         masked_images = []
+        subset_indices = []
 
         for image_key in bucket[image_index : image_index + bucket_batch_size]:
             image_info = self.image_data[image_key]
             subset = self.image_to_subset[image_key]
+            subset_indices.append((self.dataset_index, self.get_subset_index(subset)))
             route_expert_ids.append(getattr(image_info, "route_expert_id", None))
 
             # effective bucket assignment for this batch (differs from canonical for jitter batches)
@@ -3198,8 +3208,10 @@ class BaseDataset(torch.utils.data.Dataset):
                 [-1 if r is None else int(r) for r in route_expert_ids], dtype=torch.long
             )
 
-        if self.debug_dataset:
-            example["image_keys"] = bucket[image_index : image_index + bucket_batch_size]
+        # for debug_dataset and the per-sample loss log of run control
+        example["image_keys"] = bucket[image_index : image_index + bucket_batch_size]
+        # (index of the dataset in the group, index of the subset in the dataset), matching `ss_datasets` in metadata
+        example["subset_indices"] = subset_indices
         return example
 
     def get_item_for_caching(self, bucket, bucket_batch_size, image_index, jitter_reso=None):
@@ -4290,7 +4302,8 @@ class DatasetGroup(torch.utils.data.ConcatDataset):
         # simply concat together
         # TODO: handling image_data key duplication among dataset
         #   In practical, this is not the big issue because image_data is accessed from outside of dataset only for debug_dataset.
-        for dataset in datasets:
+        for i, dataset in enumerate(datasets):
+            dataset.dataset_index = i
             self.image_data.update(dataset.image_data)
             self.num_train_images += dataset.num_train_images
             self.num_reg_images += dataset.num_reg_images
@@ -5672,6 +5685,9 @@ def add_optimizer_arguments(parser: argparse.ArgumentParser):
 
 
 def add_training_arguments(parser: argparse.ArgumentParser, support_dreambooth: bool):
+    from library import run_control
+
+    run_control.add_run_control_arguments(parser)
     parser.add_argument(
         "--output_dir", type=str, default=None, help="directory to output trained model / 学習後のモデル出力先ディレクトリ"
     )
@@ -8436,8 +8452,11 @@ def save_and_remove_state_on_epoch_end(args: argparse.Namespace, accelerator, ep
             logger.info(f"removing old state: {state_dir_old}")
             shutil.rmtree(state_dir_old)
 
+    return state_dir
 
-def save_and_remove_state_stepwise(args: argparse.Namespace, accelerator, step_no):
+
+def save_state_stepwise(args: argparse.Namespace, accelerator, step_no):
+    """Save the state with the name of the step. Returns the directory. Old states are not removed."""
     model_name = default_if_none(args.output_name, DEFAULT_STEP_NAME)
 
     logger.info("")
@@ -8449,6 +8468,12 @@ def save_and_remove_state_stepwise(args: argparse.Namespace, accelerator, step_n
     if args.save_state_to_huggingface:
         logger.info("uploading state to huggingface.")
         huggingface_util.upload(args, state_dir, "/" + STEP_STATE_NAME.format(model_name, step_no))
+    return state_dir
+
+
+def save_and_remove_state_stepwise(args: argparse.Namespace, accelerator, step_no):
+    model_name = default_if_none(args.output_name, DEFAULT_STEP_NAME)
+    state_dir = save_state_stepwise(args, accelerator, step_no)
 
     last_n_steps = args.save_last_n_steps_state if args.save_last_n_steps_state else args.save_last_n_steps
     if last_n_steps is not None:
@@ -8461,6 +8486,8 @@ def save_and_remove_state_stepwise(args: argparse.Namespace, accelerator, step_n
             if os.path.exists(state_dir_old):
                 logger.info(f"removing old state: {state_dir_old}")
                 shutil.rmtree(state_dir_old)
+
+    return state_dir
 
 
 def save_state_on_train_end(args: argparse.Namespace, accelerator):
@@ -8476,6 +8503,8 @@ def save_state_on_train_end(args: argparse.Namespace, accelerator):
     if args.save_state_to_huggingface:
         logger.info("uploading last state to huggingface.")
         huggingface_util.upload(args, state_dir, "/" + LAST_STATE_NAME.format(model_name))
+
+    return state_dir
 
 
 def save_sd_model_on_train_end(
@@ -9266,8 +9295,8 @@ def line_to_prompt_dict(line: str) -> dict:
                 continue
 
             m = re.match(r"s (\d+)", parg, re.IGNORECASE)
-            if m:  # steps
-                prompt_dict["sample_steps"] = max(1, min(1000, int(m.group(1))))
+            if m:  # steps. 0 makes the prompt a reserved one, see `is_reserved_prompt`
+                prompt_dict["sample_steps"] = max(0, min(1000, int(m.group(1))))
                 continue
 
             m = re.match(r"l ([\d\.]+)", parg, re.IGNORECASE)
@@ -9363,21 +9392,218 @@ def load_prompts(prompt_file: str) -> List[Dict]:
 
     return prompts
 
-def sample_images_check(args, epoch, steps) -> bool:
+# region shared by the sampling functions of all models
+
+# When not None, the sampling functions generate these prompts regardless of the step / epoch and the prompt file.
+# The training is single-threaded around the sampling, so plain module variables are enough.
+_forced_prompts: Optional[List[Dict]] = None
+_saved_sample_collectors: List[List[str]] = []
+
+# The file names of the forced samples use numbers from this, not to overwrite the scheduled samples of the same step
+FORCED_PROMPT_ENUM_OFFSET = 100
+
+
+def should_sample_images(args: argparse.Namespace, epoch: Optional[int], steps: int) -> bool:
+    """Whether to generate sample images now. `epoch` is None for the call at each step, the epoch number at the epoch end."""
+    if _forced_prompts is not None:
+        return True
     if steps == 0:
-        if not args.sample_at_first:
-            return False
-    else:
-        if args.sample_every_n_steps is None and args.sample_every_n_epochs is None:
-            return False
-        if args.sample_every_n_epochs is not None:
-            # sample_every_n_steps は無視する
-            if epoch is None or epoch % args.sample_every_n_epochs != 0:
-                return False
+        return bool(args.sample_at_first)
+    if args.sample_every_n_steps is None and args.sample_every_n_epochs is None:
+        return False
+    if args.sample_every_n_epochs is not None:
+        # sample_every_n_steps is ignored
+        return epoch is not None and epoch % args.sample_every_n_epochs == 0
+    return steps % args.sample_every_n_steps == 0 and epoch is None  # divisible, and not the end of an epoch
+
+
+def has_sample_prompts(args: argparse.Namespace) -> bool:
+    if _forced_prompts is not None:
+        return True
+    return args.sample_prompts is not None and os.path.isfile(args.sample_prompts)
+
+
+def is_reserved_prompt(prompt_dict: Dict) -> bool:
+    """A prompt whose number of steps is 0 (`--s 0`) is a reserved prompt.
+
+    It is not generated by the scheduled sampling, but it is in the prompt file, so its text encoder outputs are cached
+    at the start of the training together with the other prompts (`load_prompts` returns it). A sampling request from
+    outside can therefore use it by its index, even if the text encoder is not in memory any more.
+    """
+    return prompt_dict.get("sample_steps") == 0
+
+
+def get_sample_prompts(args: argparse.Namespace) -> List[Dict]:
+    """The prompts to generate now: the prompt file without the reserved prompts, or the forced prompts."""
+    if _forced_prompts is not None:
+        return [dict(p) for p in _forced_prompts]
+    return [p for p in load_prompts(args.sample_prompts) if not is_reserved_prompt(p)]
+
+
+def notify_sample_saved(path: str) -> None:
+    """The sampling functions call this for each saved image."""
+    for collector in _saved_sample_collectors:
+        collector.append(path)
+
+
+@contextlib.contextmanager
+def collect_saved_samples():
+    """Yields a list to which the paths of the images saved in the context are added."""
+    collector: List[str] = []
+    _saved_sample_collectors.append(collector)
+    try:
+        yield collector
+    finally:
+        for i, c in enumerate(_saved_sample_collectors):
+            if c is collector:
+                del _saved_sample_collectors[i]
+                break
+
+
+@contextlib.contextmanager
+def force_sample_prompts(prompts: List[Dict]):
+    """In the context, the sampling functions generate `prompts` (prompt dicts) at any step."""
+    global _forced_prompts
+    previous = _forced_prompts
+    _forced_prompts = prompts
+    try:
+        yield
+    finally:
+        _forced_prompts = previous
+
+
+def build_forced_prompts(
+    args: argparse.Namespace,
+    prompts: Optional[List[Union[str, Dict]]] = None,
+    indices: Optional[List[int]] = None,
+    overrides: Optional[Dict] = None,
+) -> List[Dict]:
+    """Build the prompt dicts for a sampling request from outside of the training schedule."""
+    result: List[Dict] = []
+
+    if indices or not prompts:
+        if args.sample_prompts is None or not os.path.isfile(args.sample_prompts):
+            raise ValueError("the prompt file (--sample_prompts) is required unless prompts are given")
+        file_prompts = load_prompts(args.sample_prompts)
+        if indices:
+            for index in indices:
+                if not isinstance(index, int) or isinstance(index, bool) or not (0 <= index < len(file_prompts)):
+                    raise ValueError(f"index {index} is out of range. the prompt file has {len(file_prompts)} prompts")
+                result.append(dict(file_prompts[index]))
         else:
-            if steps % args.sample_every_n_steps != 0 or epoch is not None:  # steps is not divisible or end of epoch
-                return False
-    return True
+            result.extend(p for p in file_prompts if not is_reserved_prompt(p))
+            if len(result) == 0:
+                raise ValueError("the prompt file has no prompts for the scheduled sampling. select the prompts by index")
+
+    for prompt in prompts or []:
+        if isinstance(prompt, str):
+            result.append(line_to_prompt_dict(prompt))
+        elif isinstance(prompt, dict):
+            result.append(dict(prompt))
+        else:
+            raise ValueError(f"a prompt must be a string or a dict: {prompt!r}")
+
+    for i, prompt_dict in enumerate(result):
+        if overrides:
+            if not isinstance(overrides, dict):
+                raise ValueError("overrides must be a dict")
+            prompt_dict.update({k: v for k, v in overrides.items() if v is not None})
+        if is_reserved_prompt(prompt_dict):
+            del prompt_dict["sample_steps"]  # 0 steps cannot be generated: use the default of the model
+        prompt_dict["enum"] = FORCED_PROMPT_ENUM_OFFSET + i
+    return result
+
+
+def verify_forced_prompts_are_cached(prompts: List[Dict], cached_outputs: Dict) -> None:
+    """Raises ValueError if a prompt or a negative prompt is not in the cached text encoder outputs."""
+    for prompt_dict in prompts:
+        texts = [("prompt", prompt_dict.get("prompt", ""))]
+        if prompt_dict.get("negative_prompt") is not None:
+            texts.append(("negative prompt", prompt_dict["negative_prompt"]))
+        for kind, text in texts:
+            if text not in cached_outputs:
+                raise ValueError(
+                    f"the {kind} `{text}` is not in the prompt file (--sample_prompts). Only the prompts and the negative prompts"
+                    " of the prompt file can be used, because the text encoder outputs are cached"
+                )
+
+
+PROMPT_TE_OUTPUTS_FORMAT = "sd-scripts-prompt-te-outputs"
+PROMPT_TE_OUTPUTS_VERSION = "1"
+
+
+def save_prompt_te_outputs(path: str, outputs: Dict[str, List[torch.Tensor]]) -> None:
+    """Save the text encoder outputs of prompts. The keys of `outputs` are the texts (prompts and negative prompts)."""
+    from safetensors.torch import save_file
+
+    texts = list(outputs.keys())
+    tensors = {}
+    for i, text in enumerate(texts):
+        for j, tensor in enumerate(outputs[text]):
+            if not isinstance(tensor, torch.Tensor):
+                raise ValueError(f"the text encoder outputs must be tensors: {type(tensor)}")
+            tensors[f"{i}.{j}"] = tensor.detach().to("cpu").contiguous()
+    metadata = {
+        "format": PROMPT_TE_OUTPUTS_FORMAT,
+        "version": PROMPT_TE_OUTPUTS_VERSION,
+        "texts": json.dumps(texts, ensure_ascii=False),
+    }
+    save_file(tensors, path, metadata=metadata)
+
+
+def load_prompt_te_outputs(path: str) -> Dict[str, List[torch.Tensor]]:
+    """Load the file written by `save_prompt_te_outputs`. The tensors are on CPU. Raises ValueError if the file is not valid."""
+    from safetensors import safe_open
+
+    try:
+        outputs: Dict[str, List[torch.Tensor]] = {}
+        with safe_open(path, framework="pt", device="cpu") as f:
+            metadata = f.metadata() or {}
+            if metadata.get("format") != PROMPT_TE_OUTPUTS_FORMAT or metadata.get("version") != PROMPT_TE_OUTPUTS_VERSION:
+                raise ValueError(f"not a file of text encoder outputs of prompts (version {PROMPT_TE_OUTPUTS_VERSION})")
+            texts = json.loads(metadata.get("texts", "null"))
+            if not isinstance(texts, list) or not all(isinstance(text, str) for text in texts):
+                raise ValueError("the texts in the metadata are not valid")
+            keys = set(f.keys())
+            for i, text in enumerate(texts):
+                tensors = []
+                while f"{i}.{len(tensors)}" in keys:
+                    tensors.append(f.get_tensor(f"{i}.{len(tensors)}"))
+                outputs[text] = tensors
+        return outputs
+    except ValueError as e:
+        raise ValueError(f"failed to load the text encoder outputs {path}: {e}")
+    except Exception as e:  # OSError, SafetensorError, ...
+        raise ValueError(f"failed to load the text encoder outputs {path}: {type(e).__name__}: {e}")
+
+
+def verify_prompt_te_outputs(outputs: Dict[str, List[torch.Tensor]], reference: List[torch.Tensor]) -> None:
+    """Raises ValueError if the text encoder outputs from outside do not have the same structure as `reference`."""
+    for text, tensors in outputs.items():
+        if len(tensors) != len(reference):
+            raise ValueError(f"the text encoder outputs of `{text}` have {len(tensors)} tensors, expected {len(reference)}")
+        for j, (tensor, ref) in enumerate(zip(tensors, reference)):
+            ref = torch.as_tensor(ref)
+            name = f"the tensor {j} of the text encoder outputs of `{text}`"
+            if tensor.ndim != ref.ndim or tensor.ndim == 0:
+                raise ValueError(f"{name} has {tensor.ndim} dimensions, expected {ref.ndim}")
+            if tensor.shape[0] != ref.shape[0]:
+                raise ValueError(f"{name} has the batch size {tensor.shape[0]}, expected {ref.shape[0]}")
+            if tensor.numel() == 0:
+                raise ValueError(f"{name} is empty")
+            if tensor.ndim >= 3 and tensor.shape[2:] != ref.shape[2:]:
+                raise ValueError(f"{name} has the shape {tuple(tensor.shape)}, expected {tuple(ref.shape)} (except the length)")
+            if tensor.is_floating_point() != ref.is_floating_point():
+                raise ValueError(f"{name} has the dtype {tensor.dtype}, expected {ref.dtype}")
+            if tensor.is_floating_point() and not torch.isfinite(tensor.float()).all():
+                raise ValueError(f"{name} has non-finite values")
+
+
+# endregion
+
+
+def sample_images_check(args, epoch, steps) -> bool:
+    return should_sample_images(args, epoch, steps)
 
 
 def sample_images_common(
@@ -9399,23 +9625,12 @@ def sample_images_common(
     TODO Use strategies here
     """
 
-    if steps == 0:
-        if not args.sample_at_first:
-            return
-    else:
-        if args.sample_every_n_steps is None and args.sample_every_n_epochs is None:
-            return
-        if args.sample_every_n_epochs is not None:
-            # sample_every_n_steps は無視する
-            if epoch is None or epoch % args.sample_every_n_epochs != 0:
-                return
-        else:
-            if steps % args.sample_every_n_steps != 0 or epoch is not None:  # steps is not divisible or end of epoch
-                return
+    if not should_sample_images(args, epoch, steps):
+        return
 
     logger.info("")
     logger.info(f"generating sample images at step / サンプル画像生成 ステップ: {steps}")
-    if not os.path.isfile(args.sample_prompts):
+    if not has_sample_prompts(args):
         logger.error(f"No prompt file / プロンプトファイルがありません: {args.sample_prompts}")
         return
 
@@ -9432,17 +9647,7 @@ def sample_images_common(
         text_encoder = accelerator.unwrap_model(text_encoder)
 
     # read prompts
-    if args.sample_prompts.endswith(".txt"):
-        with open(args.sample_prompts, "r", encoding="utf-8") as f:
-            lines = f.readlines()
-        prompts = [line.strip() for line in lines if len(line.strip()) > 0 and line[0] != "#"]
-    elif args.sample_prompts.endswith(".toml"):
-        with open(args.sample_prompts, "r", encoding="utf-8") as f:
-            data = toml.load(f)
-        prompts = [dict(**data["prompt"], **subset) for subset in data["prompt"]["subset"]]
-    elif args.sample_prompts.endswith(".json"):
-        with open(args.sample_prompts, "r", encoding="utf-8") as f:
-            prompts = json.load(f)
+    prompts = get_sample_prompts(args)
 
     default_scheduler = get_my_scheduler(sample_sampler=args.sample_sampler, v_parameterization=args.v_parameterization)
 
@@ -9631,7 +9836,9 @@ def sample_image_inference(
     seed_suffix = "" if seed is None else f"_{seed}"
     i: int = prompt_dict["enum"]
     img_filename = f"{'' if args.output_name is None else args.output_name + '_'}{num_suffix}_{i:02d}_{ts_str}{seed_suffix}.png"
-    image.save(os.path.join(save_dir, img_filename))
+    img_path = os.path.join(save_dir, img_filename)
+    image.save(img_path)
+    notify_sample_saved(img_path)
 
     # send images to wandb if enabled
     if "wandb" in [tracker.name for tracker in accelerator.trackers]:

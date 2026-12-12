@@ -109,21 +109,11 @@ def sample_images(
     prompt_replacement=None,
 ):
     """anima_train_utils.sample_images for the connector path (same schedule checks, RNG handling, block swap)."""
-    if steps == 0:
-        if not args.sample_at_first:
-            return
-    else:
-        if args.sample_every_n_steps is None and args.sample_every_n_epochs is None:
-            return
-        if args.sample_every_n_epochs is not None:
-            if epoch is None or epoch % args.sample_every_n_epochs != 0:
-                return
-        else:
-            if steps % args.sample_every_n_steps != 0 or epoch is not None:
-                return
+    if not train_util.should_sample_images(args, epoch, steps):
+        return
 
     logger.info(f"Generating sample images at step {steps} (Anima-3.8B connector, negative: {negative_mode})")
-    if not os.path.isfile(args.sample_prompts):
+    if not train_util.has_sample_prompts(args):
         logger.error(f"No prompt file: {args.sample_prompts}")
         return
     if not sample_prompts_te_outputs:
@@ -135,7 +125,7 @@ def sample_images(
         raise RuntimeError("Anima-3.8B sampling: the DiT has no Semantic Connector v2 attached")
     dit.switch_block_swap_for_inference()
 
-    prompts = train_util.load_prompts(args.sample_prompts)
+    prompts = train_util.get_sample_prompts(args)
     save_dir = os.path.join(args.output_dir, "sample")
     os.makedirs(save_dir, exist_ok=True)
 
@@ -266,7 +256,9 @@ def sample_image_inference(
     seed_suffix = "" if seed is None else f"_{seed}"
     i = prompt_dict.get("enum", 0)
     img_filename = f"{'' if args.output_name is None else args.output_name + '_'}{num_suffix}_{i:02d}_{ts_str}{seed_suffix}.png"
-    image.save(os.path.join(save_dir, img_filename))
+    img_path = os.path.join(save_dir, img_filename)
+    image.save(img_path)
+    train_util.notify_sample_saved(img_path)
 
     if "wandb" in [tracker.name for tracker in accelerator.trackers]:
         wandb_tracker = accelerator.get_tracker("wandb")
