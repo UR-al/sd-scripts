@@ -163,8 +163,8 @@ def unsloth_checkpoint(function, *args):
 #   every use flat. Rounding-level, and it only reaches trained weights when t_embedder, llm_adapter or the text encoder
 #   is trained (the trainer warns at start-up for each of the three); the Blocks' LoKr / DoRA gradients are
 #   bit-identical. In the first pass the Block's attention / MLP LoKr modules read a merged weight built once per
-#   optimizer step (lycoris_fast "checkpoint merged-weight cache"); the adaLN modulation Linears run outside autocast,
-#   i.e. LyCORIS's stock forward, and are not cached.
+#   optimizer step (lycoris_fast "checkpoint merged-weight cache"). AdaLN modulation Linears are not cached.
+#   They follow the caller's bf16 autocast unless the fp32 stream requests full precision.
 # CKPT_REUSE_ATTN (needs CKPT_NOGRAD_MERGED): the first pass keeps the self-attention's flash output and softmax_lse, the
 #   recompute returns them instead of running the flash forward kernel again (library/attention.py _FlashReuse). They are
 #   dropped as soon as the Block's backward has run (2048 tier: ~68 MB per checkpointed Block until then).

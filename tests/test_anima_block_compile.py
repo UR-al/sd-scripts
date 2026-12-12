@@ -118,7 +118,9 @@ def _env():
     laf.apply_module_patches()
     torch._dynamo.reset()
     bc._warned_oob.clear()
-    yield
+    # oneDNN on some CPU builds has no low-precision convolution backward.
+    with torch.backends.mkldnn.flags(enabled=False):
+        yield
     laf.set_block_compile(False)
     laf._OFT_MAX_BLOCK = _OFT_MAX_BLOCK_DEFAULT
     laf._TSM_EXPERT_FN = False  # tsm_stage2_fn's network_args set it

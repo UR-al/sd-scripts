@@ -283,7 +283,8 @@ def test_block_without_grad_input_keeps_the_plain_checkpoint(monkeypatch):
 # ------------------------------------------------------------------------------------------------- merged-weight cache
 
 
-def test_first_pass_builds_no_graph_and_rebuilds_once_per_optimizer_step(monkeypatch):
+@pytest.mark.parametrize("stream", [False, True])
+def test_first_pass_builds_no_graph_and_rebuilds_once_per_optimizer_step(monkeypatch, stream):
     """Eager, 3 micro-steps accumulated per optimizer step, 2 optimizer steps. Plain checkpoint: every micro-step
     rebuilds each cached module's weight twice in grad mode (first pass + recompute). Flags on: once per micro-step in
     grad mode (the recompute) and once per OPTIMIZER step without grad (the cache), into the same tensor object; the
@@ -291,7 +292,7 @@ def test_first_pass_builds_no_graph_and_rebuilds_once_per_optimizer_step(monkeyp
     spy = RebuildSpy(monkeypatch)
 
     def train(nograd):
-        unet, net, _ = build()
+        unet, net, _ = build(stream=stream)
         set_flags(monkeypatch, nograd, nograd)
         params = [p for p in net.parameters() if p.requires_grad]
         opt = torch.optim.SGD(params, lr=1e-2)
@@ -300,7 +301,7 @@ def test_first_pass_builds_no_graph_and_rebuilds_once_per_optimizer_step(monkeyp
             opt.zero_grad(set_to_none=True)
             for micro in range(3):
                 laf.set_timestep(net, torch.tensor([300.0]))
-                x, t, ctx, pad = batch(seed=micro + 1)
+                x, t, ctx, pad = batch(stream=stream, seed=micro + 1)
                 with torch.autocast("cpu", dtype=torch.bfloat16):
                     y = unet(x.requires_grad_(True), t, ctx, padding_mask=pad)
                 (y.float().square().mean() / 3).backward()
@@ -312,8 +313,12 @@ def test_first_pass_builds_no_graph_and_rebuilds_once_per_optimizer_step(monkeyp
     ref, plain_counts, _, n = train(False)
     new, counts, tensors, n2 = train(True)
     assert n == n2 == 2 * 10  # per Block: self / cross attention q, k, v, out and the two MLP Linears
-    assert plain_counts == [(0, 2 * n)] * 6, plain_counts
-    assert counts == [(n, n), (0, n), (0, n)] * 2, counts
+    # Six uncached AdaLN Linears per block now inherit bf16 autocast and
+    # use the fast rebuild in each pass. The fp32 stream uses stock DoRA.
+    uncached = 0 if stream else 2 * 6
+    total = n + uncached
+    assert plain_counts == [(0, 2 * total)] * 6, plain_counts
+    assert counts == [(total, total), (uncached, total), (uncached, total)] * 2, counts
     assert all(a is b for row in tensors[1:] for a, b in zip(tensors[0], row)), "a cached tensor was replaced"
     assert all(torch.equal(a, b) for a, b in zip(ref, new)), "trained parameters differ"
 
@@ -722,24 +727,31 @@ def test_blocks_and_resolutions_share_the_graphs(soft, monkeypatch):
 def test_cached_weights_are_graph_inputs_updated_in_place(monkeypatch):
     """Compiled: after an optimizer step the cache is rebuilt in place and the same first-pass graph reads the new values
     (no recompile), giving the plain checkpoint's results for the new parameters."""
-    def two_steps(nograd, backend="aot_eager"):
+    def two_steps(nograd, backend="aot_eager", graphs=None):
         unet, net, _ = T.build(PRESET)
         perturb(net)
         unet.enable_gradient_checkpointing()
-        T.compile_toy(unet, net, backend=backend)
+        state = T.compile_toy(unet, net, backend=backend)
         set_flags(monkeypatch, nograd, nograd)
         opt = torch.optim.SGD([p for p in net.parameters() if p.requires_grad], lr=1e-2)
         first = T.step(unet, net, *batch(), checkpoint=True)
+        if graphs is not None:
+            # The bf16 autocast AdaLN keeps both residuals in the same dtype.
+            # One shared graph for the first pass and one for the recompute.
+            assert len(graphs) == 2
         opt.step()
-        return first, T.step(unet, net, *batch(), checkpoint=True)
+        second = T.step(unet, net, *batch(), checkpoint=True)
+        if graphs is not None:
+            assert len(graphs) == 2
+            assert state.eager_calls == 0 and state.compiled_calls == 4 * len(unet.blocks)
+        return first, second
 
     ref = two_steps(False)
     backend, calls = T.counting_backend("aot_eager")
-    new = two_steps(True, backend)
+    new = two_steps(True, backend, calls)
     T.assert_same(ref[0], new[0], "first step")
     T.assert_same(ref[1], new[1], "after the optimizer step")
     assert not torch.equal(ref[0][0], ref[1][0])  # the step did change the model
-    assert len(calls) == 4  # first pass + recompute, for Block 0's bf16 input and Block 1's fp32 stream
 
 
 # ------------------------------------------------------------------------------------------------- RNG / other inputs
