@@ -1759,11 +1759,21 @@ class BaseDataset(torch.utils.data.Dataset):
         self.image_to_subset[info.image_key] = subset
 
     def get_subset_index(self, subset) -> Optional[int]:
-        # by identity: subsets with the same settings are different subsets
-        for i, s in enumerate(self.subsets):
-            if s is subset:
+        # Settings can be identical. Cache by identity and verify the hit,
+        # since Windows DataLoader workers unpickle objects at new addresses.
+        if len(self.subsets) == 1:
+            return 0 if self.subsets[0] is subset else None
+        key = id(subset)
+        index = getattr(self, "_subset_positions", None)
+        if index is not None:
+            i = index.get(key)
+            if i is not None and i < len(self.subsets) and self.subsets[i] is subset:
                 return i
-        return None
+        index = {}
+        for i, item in enumerate(self.subsets):
+            index.setdefault(id(item), i)
+        self._subset_positions = index
+        return index.get(key)
 
     def get_subset_resolution(self, subset: BaseSubset) -> Tuple[int, int]:
         """Return the effective resolution for a subset."""

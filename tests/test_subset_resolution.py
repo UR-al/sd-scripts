@@ -39,6 +39,40 @@ def _add_image(dataset, key, subset, image_size):
     return info
 
 
+class CountIterations(list):
+    scans = 0
+
+    def __iter__(self):
+        self.scans += 1
+        return super().__iter__()
+
+
+def test_subset_lookup_reuses_the_index_and_preserves_identity():
+    data = _dataset()
+    subsets = CountIterations(_subset() for _ in range(500))
+    data.subsets = subsets
+    assert data.get_subset_index(subsets[-1]) == 499
+    assert data.get_subset_index(subsets[0]) == 0
+    assert data.get_subset_index(subsets[375]) == 375
+    assert subsets.scans == 1
+    assert data.get_subset_index(_subset()) is None
+    before = subsets[0]
+    subsets.reverse()
+    assert data.get_subset_index(before) == 499
+    subsets.append(before)
+    assert data.get_subset_index(before) == 499
+
+
+def test_spawned_worker_rebuilds_process_local_identity_index():
+    import pickle
+    data = _dataset()
+    data.subsets = [_subset() for _ in range(64)]
+    assert data.get_subset_index(data.subsets[42]) == 42
+    restored = pickle.loads(pickle.dumps(data))
+    assert restored.get_subset_index(restored.subsets[42]) == 42
+    assert restored.get_subset_index(data.subsets[42]) is None
+
+
 def test_subset_schema_accepts_resolution_and_bucket_bounds():
     sanitizer = ConfigSanitizer(True, False, False, True)
     config = {

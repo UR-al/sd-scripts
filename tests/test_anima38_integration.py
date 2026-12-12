@@ -782,6 +782,8 @@ class _PairingDataset(train_util.BaseDataset):
     """Just enough BaseDataset state for the real __getitem__ with in-memory latents and disk TE caches."""
 
     def __init__(self, infos, subset, caching, tokenize_strategy, batch_size):
+        self.dataset_index = 0
+        self.subsets = [subset]
         self.image_data = {key: info for key, info in infos.items()}
         self.image_to_subset = {key: subset for key in infos}
         self.batch_buckets = [list(infos)]
