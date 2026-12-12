@@ -168,6 +168,7 @@ class RoutedLokrConfig:
     shared_freeze_steps: int = 0
     shared_freeze_epoch: int = 0
     local_warmup_steps: int = 0
+    shared_order: str = "stratified"  # async Phase 1: original jitter, or "balanced" base windows
 
     @property
     def num_experts(self) -> int:
@@ -323,6 +324,17 @@ def parse_config(kw: dict) -> RoutedLokrConfig:
             "routed_async_accum=true 는 routed_group_steps=true 와 함께 쓸 수 없습니다(둘 중 하나만 선택하세요)",
         )
 
+    shared_order = str(kw.get("routed_shared_order", "stratified")).strip().lower()
+    if shared_order not in ("stratified", "balanced"):
+        raise _err(
+            f"routed_shared_order={shared_order!r}: use 'stratified' or 'balanced'",
+            f"routed_shared_order={shared_order!r}: 'stratified' 또는 'balanced' 만 쓸 수 있습니다",
+        )
+    if "routed_shared_order" in kw and not async_accum:
+        raise _err(
+            "routed_shared_order needs routed_async_accum=true",
+            "routed_shared_order 는 routed_async_accum=true 와 함께만 쓸 수 있습니다",
+        )
     shared_accum = _int(kw, "routed_shared_accum", None)
     if shared_accum is not None:
         if not async_accum:
@@ -515,6 +527,7 @@ def parse_config(kw: dict) -> RoutedLokrConfig:
         expert_cap=expert_cap,
         expert_cap_rows=expert_cap_rows,
         async_accum=async_accum,
+        shared_order=shared_order,
         shared_accum=shared_accum,
         expert_accum=expert_accum,
         shared_freeze_steps=int(shared_freeze_steps),

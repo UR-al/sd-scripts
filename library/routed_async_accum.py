@@ -1,5 +1,5 @@
 # Routed-LoKr v2 async per-branch gradient accumulation, automatic early shared freeze, and per-group local LR warmup
-# (network_args routed_async_accum=true, routed_shared_accum=N, routed_expert_accum=M,
+# (network_args routed_async_accum=true, routed_shared_accum=N, routed_expert_accum=M, routed_shared_order=balanced,
 #  routed_shared_freeze_epoch=E / routed_shared_freeze_steps=S, routed_local_warmup_steps=W).
 #
 # Phase 1 (while shared branch trains):
@@ -8,6 +8,7 @@
 #     then ordered across routes via stratified window-round-robin (`interleave_route_windows`) so each expert runs
 #     its G_expert window contiguously, immediately steps, and frees p.grad = None -> AT MOST ONE expert ever holds
 #     p.grad in VRAM (+0 B extra expert grad vs routed_group_steps; net -1.05..-1.45 GiB VRAM with shared_factor=8).
+#   - Optional routed_shared_order=balanced redistributes only base windows within the same epoch budget.
 #   - Every micro-step has batch_size=1 (single route -> --anima_block_compile stays 100% compiled and cache-local).
 #   - Shared accumulates across multiple artists' windows (default G_shared = max(grad_accum, K_trainable * G_expert))
 #     using stashed saved-grad isolation (only ~165 MiB at shared_factor=8) so multi-window shared accumulation is
@@ -25,8 +26,9 @@ import json
 import logging
 import os
 import random
+from collections import defaultdict, deque
 from dataclasses import dataclass
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Deque, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import torch
 from safetensors.torch import load_file, save_file
@@ -249,6 +251,11 @@ def summary_lines(counts: Mapping[int, rgs.RouteCount], cfg: Any, grad_accum_bas
         f" / 비동기 누적: 공통 {g_shared}장, 전문가 {g_expert}장; 공통 동결={freeze_desc_ko};"
         f" 로컬 워밍업={int(getattr(cfg, 'local_warmup_steps', 0) or 0)}",
     ]
+    if getattr(cfg, "shared_order", "stratified") == "balanced":
+        lines.append(
+            "routed_shared_order=balanced: balance base windows while shared trains, keep boost slots fixed"
+            " / 공통 학습 중 기본 묶음을 경로별로 분산합니다. 부스트 위치는 유지합니다."
+        )
     ratio = getattr(cfg, "expert_ratio", None)
     if ratio is not None:
         lines.append(
@@ -328,6 +335,8 @@ def metadata(
         "expert_steps_per_epoch": rgs.steps_per_epoch(counts),
         "micro_batches_per_epoch": rgs.steps_per_epoch(counts) * g_expert,
     }
+    if getattr(cfg, "shared_order", "stratified") == "balanced":
+        info["shared_order"] = "balanced"
     if getattr(cfg, "expert_cap_rows", None) is not None:
         info["expert_cap_rows"] = [int(c) for c in cfg.expert_cap_rows]
     eff_cap = rgs.effective_expert_cap(cfg, g_expert)
@@ -376,6 +385,55 @@ def interleave_route_windows(windows: Sequence[rgs.Window], seed: int, epoch: in
             keyed.append(((float(j) + u) * inv_m, tie, r, j, w))
     keyed.sort(key=lambda entry: (entry[0], entry[1], entry[2], entry[3]))
     return [entry[4] for entry in keyed]
+
+
+def balance_base_windows(
+    ordered: Sequence[rgs.Window], seed: int, epoch: int, expert_group: int, shared_group: int
+) -> List[rgs.Window]:
+    """Spread each route's base windows across shared updates without moving boost slots.
+
+    Plan from the epoch number, independent of loader prefetch and skipped batches on resume.
+    The boundaries are nominal: an overflow can delay the actual shared update.
+    """
+    if shared_group <= expert_group:
+        return list(ordered)
+    queues: Dict[int, Deque[rgs.Window]] = defaultdict(deque)
+    for w in ordered:
+        if not w.expert_only:
+            queues[w.route].append(w)
+    if len(queues) < 2:
+        return list(ordered)
+
+    # At slot j, serve the route furthest below its cumulative quota. Integer
+    # deficits and a fixed per-seed tie order keep equal routes spaced across epochs.
+    counts = {r: len(q) for r, q in queues.items()}
+    total = sum(counts.values())
+    rng = random.Random(f"fairshare:{seed}")
+    tie = {r: rng.random() for r in sorted(counts)}
+    served = dict.fromkeys(counts, 0)
+    slots = []
+    for j in range(1, total + 1):
+        remaining = (r for r in counts if served[r] < counts[r])
+        route = max(remaining, key=lambda r: (j * counts[r] - total * served[r], tie[r]))
+        slots.append(route)
+        served[route] += 1
+
+    # Shuffle only whole slots inside a shared update. For non-divisible
+    # accumulation sizes the window straddling a boundary stays in its slot.
+    rng = random.Random(f"within:{seed}:{epoch}")
+    previous_rows = max(0, epoch - 1) * total * expert_group
+    start = 0
+    while start < total:
+        offset = (previous_rows + start * expert_group) % shared_group
+        fit = (shared_group - offset) // expert_group
+        stop = min(total, start + max(1, fit))
+        block = slots[start:stop]
+        rng.shuffle(block)
+        slots[start:stop] = block
+        start = stop
+
+    routes = iter(slots)
+    return [w if w.expert_only else queues[next(routes)].popleft() for w in ordered]
 
 
 def interleave_windows(windows: Sequence[rgs.Window], seed: int, epoch: int) -> List[Tuple[int, int, bool]]:
@@ -495,6 +553,8 @@ class RoutedAsyncSampler(torch.utils.data.Sampler):
         keys = self.last_keys
         self.last_phase_contiguous = bool(self.shared_frozen)
         ordered = list(windows) if self.shared_frozen else interleave_route_windows(windows, self.seed, int(epoch))
+        if not self.shared_frozen and getattr(self.cfg, "shared_order", "stratified") == "balanced":
+            ordered = balance_base_windows(ordered, self.seed, int(epoch), self.group, self.shared_group)
         self.last_ordered_windows = ordered
         flat = rgs.flatten(ordered)
         return [(i, r, x, keys[i]) for i, r, x in flat]
@@ -751,6 +811,24 @@ class RoutedAsyncController:
         self._pending_active = active
         self._pending_saved = saved
 
+    def _discard_expert_grads(self, target: str, *, failed_row: bool) -> None:
+        # For experts epoch_overflows counts discarded *rows*, including any
+        # partial window that was accumulated before the non-finite backward.
+        self.epoch_overflows[target] += self.acc_count[target] + int(failed_row)
+        for p in self.target_params[target]:
+            p.grad = None
+        self.acc_count[target] = 0
+        self.expert_accum_scale.pop(target, None)
+
+    def _align_after_overflow(self, target: str) -> None:
+        # Dropped rows still occupy slots in the sampler's contiguous expert window.
+        # Clear its incomplete tail at the planned boundary. Older resumes can have
+        # already passed it, in which case the mixed partial cannot be separated.
+        window = self.target_window[target]
+        dropped = self.epoch_overflows[target] % window
+        if dropped and dropped + self.acc_count[target] >= window:
+            self._discard_expert_grads(target, failed_row=False)
+
     def after_micro_step(self, optimizer: Any, max_grad_norm: float = 0.0) -> StepOutcome:
         """Validate finiteness, merge `shared` fresh grad into `saved`, advance in-place `expert_e` accumulation,
         unscale ready experts once, step ready targets in one `raw_optimizer.step()` call, and check step-freeze."""
@@ -794,12 +872,7 @@ class RoutedAsyncController:
             for t in active:
                 if t == SHARED_TARGET:
                     continue
-                dropped = int(self.acc_count.get(t, 0)) + 1
-                for p in self.target_params[t]:
-                    p.grad = None
-                self.acc_count[t] = 0
-                self.expert_accum_scale.pop(t, None)
-                self.epoch_overflows[t] = self.epoch_overflows.get(t, 0) + dropped
+                self._discard_expert_grads(t, failed_row=True)
             self.total_overflows += 1
             if scaler_enabled:
                 _update_grad_scaler(scaler, found_inf=True)
@@ -815,6 +888,8 @@ class RoutedAsyncController:
             if self.acc_count[t] == 0:
                 self.expert_accum_scale[t] = scale
             self.acc_count[t] += 1
+            if self.epoch_overflows[t]:
+                self._align_after_overflow(t)
             if self.acc_count[t] >= self.target_window[t]:
                 used_scale = float(self.expert_accum_scale.pop(t, scale))
                 alpha_e = float(self.grad_accum_base) / (used_scale * float(self.target_window[t]))
@@ -960,6 +1035,29 @@ class RoutedAsyncController:
         )
         return metrics
 
+    def _accumulating_param_ids(self) -> set:
+        return {
+            id(p) for t, cnt in self.acc_count.items() if cnt > 0 for p in self.target_params[t]
+        }
+
+    def _balanced_plan(self) -> Optional[dict]:
+        """Inputs needed to replay balanced slots when skipping already-consumed batches."""
+        if getattr(self.cfg, "shared_order", "stratified") != "balanced":
+            return None
+        plan = {
+            "version": 1,
+            "shared_accum": self.g_shared,
+            "expert_accum": self.g_expert,
+            "loop_accum": self.grad_accum_base,
+        }
+        if self.sampler is not None:
+            plan["seed"] = self.sampler.seed
+            plan["routes"] = [
+                [rgs.route_label(self.cfg, r), c.rows, c.base, c.boost]
+                for r, c in sorted(self.sampler.counts.items())
+            ]
+        return plan
+
     def save_state(self, output_dir: str) -> None:
         """Persist `routed_async_state.json` and any non-zero partial accumulated gradients (`routed_async_grads.safetensors`)."""
         os.makedirs(output_dir, exist_ok=True)
@@ -973,13 +1071,14 @@ class RoutedAsyncController:
             "total_overflows": int(self.total_overflows),
             "expert_accum_scale": {k: float(v) for k, v in self.expert_accum_scale.items()},
         }
+        plan = self._balanced_plan()
+        if plan is not None:
+            state["balanced_plan"] = plan
         json_path = os.path.join(output_dir, STATE_JSON_FILE)
         with open(json_path, "w", encoding="utf-8") as f:
             json.dump(state, f, indent=2)
 
-        active_param_ids = {
-            id(p) for t, cnt in self.acc_count.items() if int(cnt) > 0 for p in self.target_params.get(t, ())
-        }
+        active_param_ids = self._accumulating_param_ids()
         grad_tensors: Dict[str, torch.Tensor] = {}
         if active_param_ids:
             for name, p in self.network.named_parameters():
@@ -1003,6 +1102,14 @@ class RoutedAsyncController:
             return False
         with open(json_path, "r", encoding="utf-8") as f:
             state = json.load(f)
+
+        # Legacy states used the stratified order. Phase 2 uses the same direct
+        # order for both policies, even when the shared branch froze mid-run.
+        if not state.get("sampler_shared_frozen", False) and state.get("balanced_plan") != self._balanced_plan():
+            raise _err(
+                "cannot replay the saved windows: restore routed_shared_order, seed, accumulation sizes and route counts",
+                "저장된 묶음 순서를 재현할 수 없습니다. routed_shared_order, seed, 누적 크기와 라우트 구성을 복원하세요",
+            )
 
         for k, v in (state.get("acc_count") or {}).items():
             if k in self.acc_count:
@@ -1030,14 +1137,19 @@ class RoutedAsyncController:
         if self.sampler is not None:
             self.sampler.set_shared_frozen(bool(state.get("sampler_shared_frozen", self.shared_frozen)))
 
+        for t in self.target_params:
+            if t != SHARED_TARGET and self.epoch_overflows[t]:
+                self._align_after_overflow(t)
+
         grads_path = os.path.join(input_dir, STATE_GRADS_FILE)
         loaded_grads = 0
         if os.path.exists(grads_path):
+            active_param_ids = self._accumulating_param_ids()
             saved_grads = load_file(grads_path, device="cpu")
             named = dict(self.network.named_parameters())
             for name, g in saved_grads.items():
                 p = named.get(name)
-                if p is not None and p.requires_grad:
+                if p is not None and p.requires_grad and id(p) in active_param_ids:
                     p.grad = g.to(device=p.device, dtype=p.dtype)
                     loaded_grads += 1
 

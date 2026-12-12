@@ -66,6 +66,33 @@ Known limitation: GoRA / RaLoRA / LoRA² with DoRA on the factored path (`_LowRa
 entry that is exactly 0 on a nonzero base row (LyCORIS never initialises one, it starts at `||W0_i||`; only a file
 trained on another base can bring one) gets that entry's gradient without its base term; everything else stays exact.
 
+## Routed LoKr shared sampling
+
+For a new `algo=routed-lokr` run, add these two strings to the existing `network_args` array
+to spread each route's base windows across shared updates.
+
+```toml
+"routed_async_accum=True",
+"routed_shared_order=balanced",
+```
+
+Use a fixed seed, batch size 1 and one training process. Leave `routed_group_steps` off.
+Omitting `routed_shared_order` keeps the original `stratified` order. Plain `algo=lokr` with DoRA
+continues to use its existing training path.
+
+For example, `routed_expert_accum=10` and `routed_shared_accum=70` give seven base windows per
+shared update. The sampler gives priority to routes furthest below their share of the epoch's
+base windows, then shuffles whole windows inside each planned update. It preserves route totals,
+the row order within each route's base windows, and the positions of expert-only boosts.
+Shared-only rows count as their own route. The order stays unchanged when the shared window is
+no larger than the expert window or when shared is already frozen at the start of the epoch.
+
+When resuming an active shared phase, keep the same order, seed, accumulation sizes and route
+counts so the trainer skips the same batches. Older async states use `stratified`. The selected
+balanced order is recorded in `ss_routed_group_windows`. A non-finite gradient can delay a shared
+update. The trainer retains finite shared contributions and drops the damaged expert window's
+partial gradient before the next window.
+
 ## Under `--anima_block_compile`
 
 `anima_train_network.py --anima_block_compile` (`library/anima_block_compile.py`, `docs/anima_train_network.md`) traces

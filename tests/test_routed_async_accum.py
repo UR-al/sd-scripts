@@ -211,6 +211,76 @@ def test_parse_config_and_startup_refusals(tmp_path, caplog):
 # ======================================================================================================================
 
 
+def test_shared_order_is_opt_in_for_async_routed_lokr_only():
+    args = argparse.Namespace(network_module="lycoris.kohya", network_args=["algo=lokr", "dora_wd=True"])
+    assert routed_lokr.config_from_args(args) is None
+    args.network_args = ["algo=routed-lokr", "routed_triggers=@a,@b", "routed_async_accum=True"]
+    default = routed_lokr.config_from_args(args)
+    assert default.shared_order == "stratified"
+    args.network_args.append("routed_shared_order=balanced")
+    balanced = routed_lokr.config_from_args(args)
+    assert balanced.shared_order == "balanced"
+    counts = rgs.window_counts({0: 10, 1: 12}, 2)
+    assert any("routed_shared_order=balanced" in line for line in raa.summary_lines(counts, balanced, 2))
+    info = json.loads(raa.metadata(counts, balanced, 2, seed=42)["ss_routed_group_windows"])
+    assert info["shared_order"] == "balanced"
+    assert "shared_order" not in json.loads(raa.metadata(counts, default, 2)["ss_routed_group_windows"])
+    with pytest.raises(ValueError, match="routed_shared_order needs routed_async_accum"):
+        _parse(routed_group_steps=True, routed_shared_order="balanced")
+    with pytest.raises(ValueError, match="routed_shared_order"):
+        _parse(routed_async_accum=True, routed_shared_order="misspelled")
+
+
+def test_balanced_shared_order_spreads_base_windows_and_preserves_expert_work():
+    # Six frequent routes and one rare route, 43 base windows per epoch.
+    # A shared update spans 7 windows, so the update boundaries drift each epoch.
+    sizes = [13, 15, 20, 21, 19, 2, 30]
+    rows = [[r] * size for r, size in enumerate(sizes)]
+    options = dict(
+        routed_triggers="a,b,c,d,e,f,g", routed_labels="A,B,C,D,E,F,G",
+        routed_async_accum=True, routed_expert_accum=2, routed_shared_accum=14,
+        routed_expert_cap="7,7,7,7,7,0,7", routed_expert_ratio="7,7,7,7,7,3,7",
+    )
+    epoch = Value("i", 1)
+
+    def sampler(**overrides):
+        ds = _RoutedRows(rows, seed=42, prefix="artists")
+        return raa.RoutedAsyncSampler(train_util.DatasetGroup([ds]), _parse(**options, **overrides), 2, 42, epoch)
+
+    original = sampler()
+    balanced = sampler(routed_shared_order="balanced")
+    shared_routes = []
+    for ep in range(1, 8):
+        epoch.value = ep
+        default = list(original)
+        planned = original.plan_windows(ep)
+        assert [item[:3] for item in default] == rgs.flatten(raa.interleave_route_windows(planned, 42, ep))
+        ordered = list(balanced)
+        assert ordered == list(balanced)
+        assert len(ordered) == len(default) == 90
+        assert sorted(ordered) == sorted(default)
+        assert all(ordered[i] == item for i, item in enumerate(default) if item[2])
+        for route in range(7):
+            before = [item for item in default if item[1] == route and not item[2]]
+            after = [item for item in ordered if item[1] == route and not item[2]]
+            assert before == after
+        for first, second in zip(ordered[::2], ordered[1::2]):
+            assert first[1:3] == second[1:3]
+            if not first[2]:
+                shared_routes.append(first[1])
+
+    updates = [set(shared_routes[i:i+7]) for i in range(0, len(shared_routes), 7)]
+    assert len(updates) == 43
+    assert all({0, 1, 2, 3, 4, 6} <= routes for routes in updates)
+    assert sum(len(routes) == 7 for routes in updates) == 7
+
+    # A fresh sampler must reproduce an epoch directly, including its carry.
+    assert list(sampler(routed_shared_order="balanced")) == ordered
+    balanced.set_shared_frozen(True)
+    original.set_shared_frozen(True)
+    assert list(balanced) == list(original)
+
+
 def test_sampler_window_round_robin_cap_rows_and_phase_switch():
     ds0 = _RoutedRows([[0] * 14 + [1] * 7, [2] * 5 + [0] * 4], seed=13, prefix="d0")
     ds1 = _RoutedRows([[1] * 5 + [2] * 3 + [None] * 4], seed=13, prefix="d1")
@@ -496,15 +566,17 @@ def test_fp16_inf_nan_isolation_and_grad_scaler_backoff(came_cls):
         # shared accumulated with alpha = 4/(scale*4) -> sum of 3 samples divided by 4; multiply by 4/3 -> mean of 3!
         assert torch.allclose(got_g * (4.0 / 3.0), exp_g, atol=1e-6, rtol=1e-6)
 
-    # Overflow remainder alignment at epoch end:
+    # Overflow remainder alignment at the planned window boundary, before changing routes:
     # expert_0 saw 2 clean + 1 inf (dropped 3) + 1 nan (dropped 1) + 1 clean -> acc_count=1, epoch_overflows=4.
-    # Add 1 more clean sample -> acc_count=2, (2 + 4) % 3 == 0 -> on_epoch_end clears & aligns cleanly!
+    # One more clean sample completes the damaged window. Neither expert window should be stepped.
     ctrl.before_micro_step([0], optimizer=wrapped_opt)
     laf.set_route_experts(net, [0])
     ((_loss_fp32(model, batches[0]) / 4.0) * scaler.get_scale()).backward()
     laf.clear_route_experts(net)
     ctrl.after_micro_step(wrapped_opt)
-    assert ctrl.acc_count["expert_0"] == 2 and ctrl.epoch_overflows["expert_0"] == 4
+    assert ctrl.acc_count["expert_0"] == 0 and ctrl.epoch_overflows["expert_0"] == 6
+    assert ctrl.local_step["expert_0"] == 0 and ctrl.local_step["shared"] == 1
+    assert all(p.grad is None for p in ctrl.target_params["expert_0"])
     ctrl.on_epoch_end(1)
     assert ctrl.acc_count["expert_0"] == 0
 
@@ -513,6 +585,70 @@ def test_fp16_inf_nan_isolation_and_grad_scaler_backoff(came_cls):
     ctrl.epoch_overflows["expert_1"] = 0
     with pytest.raises(RuntimeError, match="acc_count=1/3"):
         ctrl.on_epoch_end(2)
+
+
+@pytest.mark.parametrize("bad_rows", [(1,), (2,), (3,), (2, 5), (1, 2)])
+def test_overflow_does_not_carry_expert_gradients_into_the_next_window(tmp_path, came_cls, bad_rows):
+    model, net, cfg, opt = _build_net_and_came(
+        came_cls, model_dtype=torch.float32, routed_expert_accum="3", routed_shared_accum="4"
+    )
+    scaler = torch.amp.GradScaler("cpu", init_scale=4096.0, growth_interval=100)
+    wrapped = argparse.Namespace(optimizer=opt, scaler=scaler)
+    ctrl = raa.RoutedAsyncController(net, wrapped, cfg, grad_accum_base=3)
+
+    # A damaged A window, an expert-only B window, then intact C and A windows.
+    for row, route in enumerate([0] * 3 + [1] * 3 + [2] * 3 + [0] * 3, 1):
+        boost = route == 1
+        ctrl.before_micro_step([route], expert_only=boost, optimizer=wrapped)
+        laf.set_route_experts(net, [route], expert_only=boost)
+        scaler.scale(_loss_fp32(model, make_batch(500 + row, B=1)) / 3.0).backward()
+        laf.clear_route_experts(net)
+        if row in bad_rows:
+            ctrl.target_params[f"expert_{route}"][0].grad.view(-1)[0] = float("inf")
+        result = ctrl.after_micro_step(wrapped, max_grad_norm=1.0)
+        assert result.overflow == (row in bad_rows)
+        for e in range(3):
+            if e != route or row % 3 == 0:
+                assert all(p.grad is None for p in ctrl.target_params[f"expert_{e}"]), (row, e)
+                assert ctrl.acc_count[f"expert_{e}"] == 0
+                assert f"expert_{e}" not in ctrl.expert_accum_scale
+        if row == 2:
+            # Resume inside the first window, before its last row settles the overflow.
+            ctrl.save_state(str(tmp_path))
+            ctrl = raa.RoutedAsyncController(net, wrapped, cfg, grad_accum_base=3)
+            assert ctrl.load_state(str(tmp_path))
+
+    # Only the affected expert windows are lost. Shared keeps every finite, non-boost row.
+    good_shared = 9 - sum(row <= 3 for row in bad_rows)
+    assert ctrl.local_step == {"shared": good_shared // 4, "expert_0": 1, "expert_1": int(5 not in bad_rows), "expert_2": 1}
+    assert ctrl.acc_count["shared"] == good_shared % 4
+    assert scaler.get_scale() == 4096.0 / (2 ** len(bad_rows))
+    ctrl.on_epoch_end(1)
+
+
+def test_resume_old_overflow_state_drops_stale_expert_tail_but_keeps_shared(tmp_path, came_cls):
+    model, net, cfg, opt = _build_net_and_came(came_cls, model_dtype=torch.float32, routed_expert_accum="3")
+    ctrl = raa.RoutedAsyncController(net, opt, cfg, grad_accum_base=3)
+    ctrl.before_micro_step([0], optimizer=opt)
+    laf.set_route_experts(net, [0])
+    (_loss_fp32(model, make_batch(77, B=1)) / 3.0).backward()
+    laf.clear_route_experts(net)
+    ctrl.after_micro_step(opt)
+    expected = next(p.grad.clone() for p in ctrl.target_params["shared"] if p.grad is not None)
+    ctrl.save_state(str(tmp_path))
+
+    # A v1 checkpoint after two dropped rows and one good row used to keep the
+    # good row's partial expert gradient even though the next route was due.
+    state_path = tmp_path / raa.STATE_JSON_FILE
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    state["epoch_overflows"]["expert_0"] = 2
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    resumed = raa.RoutedAsyncController(net, opt, cfg, grad_accum_base=3)
+    assert resumed.load_state(str(tmp_path))
+    assert resumed.acc_count["expert_0"] == 0
+    assert all(p.grad is None for p in resumed.target_params["expert_0"])
+    assert resumed.acc_count["shared"] == 1
+    assert torch.equal(next(p.grad for p in resumed.target_params["shared"] if p.grad is not None), expected)
 
 
 # ======================================================================================================================
@@ -671,7 +807,7 @@ def test_shared_auto_freeze_norms_and_block_compile(came_cls):
 # ======================================================================================================================
 
 
-def _run_async_training(tmp_path, came_cls, *, stop_at_global=None, resume_at_global=None):
+def _run_async_training(tmp_path, came_cls, *, stop_at_global=None, resume_at_global=None, **network_args):
     from accelerate import Accelerator
     from accelerate.state import AcceleratorState, GradientState
 
@@ -694,6 +830,7 @@ def _run_async_training(tmp_path, came_cls, *, stop_at_global=None, resume_at_gl
         routed_expert_accum="3",
         routed_shared_freeze_epoch="1",
         routed_local_warmup_steps="3",
+        **network_args,
     )
     lr_tensor_ids_before = [id(g["lr"]) for g in opt.param_groups if isinstance(g.get("lr"), torch.Tensor)]
     assert len(lr_tensor_ids_before) == len(opt.param_groups)
@@ -780,8 +917,9 @@ def _run_async_training(tmp_path, came_cls, *, stop_at_global=None, resume_at_gl
     return acc.unwrap_model(net), ctrl, seen_lrs
 
 
-def test_local_warmup_resume_and_saved_format_compat(tmp_path, came_cls):
-    full_net, full_ctrl, seen_lrs = _run_async_training(tmp_path, came_cls)
+@pytest.mark.parametrize("options", [{}, {"routed_shared_order": "balanced"}], ids=["default", "balanced"])
+def test_local_warmup_resume_and_saved_format_compat(tmp_path, came_cls, options):
+    full_net, full_ctrl, seen_lrs = _run_async_training(tmp_path, came_cls, **options)
     assert full_ctrl.shared_frozen is True
     # Every stepped target must receive exact `scheduled_lr * min(1.0, local_step / 3.0)` (W=3 local warmup composed with LambdaLR)
     assert len(seen_lrs) > 0
@@ -793,12 +931,12 @@ def test_local_warmup_resume_and_saved_format_compat(tmp_path, came_cls):
     assert math.isclose(first_e0, 1.0 / 3.0, rel_tol=1e-5) and math.isclose(third_e0, 1.0, rel_tol=1e-5)
 
     # Stop mid-window (global_step=1 -> 2 micro-batches of a 3-sample expert window & 5-sample shared window)
-    _, stopped_ctrl, _ = _run_async_training(tmp_path, came_cls, stop_at_global=1)
+    _, stopped_ctrl, _ = _run_async_training(tmp_path, came_cls, stop_at_global=1, **options)
     assert stopped_ctrl.acc_count["shared"] == 2
     assert any(stopped_ctrl.acc_count[f"expert_{e}"] == 2 for e in range(3))
     assert (tmp_path / "async_ckpt" / raa.STATE_GRADS_FILE).is_file()
 
-    resumed_net, resumed_ctrl, _ = _run_async_training(tmp_path, came_cls, resume_at_global=1)
+    resumed_net, resumed_ctrl, _ = _run_async_training(tmp_path, came_cls, resume_at_global=1, **options)
     assert resumed_ctrl.local_step == full_ctrl.local_step
     assert resumed_ctrl.shared_frozen is True
 
@@ -830,3 +968,22 @@ def test_local_warmup_resume_and_saved_format_compat(tmp_path, came_cls):
         {"routed_parent": saved_v2, "routed_triggers": "@d", "routed_labels": "D", "factor": "4", "full_matrix": "True"}
     )
     assert append_cfg.triggers == ("@a", "@b", "@c", "@d") and append_cfg.frozen_experts == 3 and append_cfg.shared_factor == 8
+
+
+def test_resume_does_not_mix_different_shared_orders_or_balanced_seeds(tmp_path, came_cls):
+    def controller(seed, **kwargs):
+        _, net, cfg, opt = _build_net_and_came(came_cls, routed_expert_accum="3", **kwargs)
+        ds = _RoutedRows([[0, 0, 0, 1, 1, 1, 2, 2, 2]], seed=seed, prefix="resume")
+        sampler = raa.RoutedAsyncSampler(train_util.DatasetGroup([ds]), cfg, 2, seed, Value("i", 1))
+        return raa.RoutedAsyncController(net, opt, cfg, grad_accum_base=2, sampler=sampler)
+
+    original = controller(42)
+    balanced = controller(42, routed_shared_order="balanced")
+    original.save_state(str(tmp_path))
+    with pytest.raises(ValueError, match="routed_shared_order"):
+        balanced.load_state(str(tmp_path))
+    balanced.save_state(str(tmp_path))
+    with pytest.raises(ValueError, match="routed_shared_order"):
+        original.load_state(str(tmp_path))
+    with pytest.raises(ValueError, match="seed"):
+        controller(41, routed_shared_order="balanced").load_state(str(tmp_path))
