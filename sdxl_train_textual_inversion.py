@@ -60,7 +60,17 @@ class SdxlTextualInversionTrainer(train_textual_inversion.TextualInversionTraine
     def get_text_encoding_strategy(self, args):
         return strategy_sdxl.SdxlTextEncodingStrategy()
 
-    def call_unet(self, args, accelerator, unet, noisy_latents, timesteps, text_conds, batch, weight_dtype):
+    def encode_batch(self, args, accelerator, strategy, tokenize_strategy, text_encoders, batch):
+        ids = [tokens.to(accelerator.device) for tokens in batch["input_ids_list"]]
+        masks = batch.get("attn_mask_list")
+        if masks is not None:
+            masks = [mask.to(accelerator.device) if mask is not None else None for mask in masks]
+        models = [*text_encoders, accelerator.unwrap_model(text_encoders[-1])]
+        encoded, stitched = strategy.encode_tokens(tokenize_strategy, models, ids, attn_masks=masks)
+        return encoded, stitched[1]
+
+    def call_unet(self, args, accelerator, unet, noisy_latents, timesteps, text_conds, batch, weight_dtype,
+                  encoder_attention_mask=None):
         noisy_latents = noisy_latents.to(weight_dtype)  # TODO check why noisy_latents is not weight_dtype
 
         # get size embeddings
@@ -74,7 +84,8 @@ class SdxlTextualInversionTrainer(train_textual_inversion.TextualInversionTraine
         vector_embedding = torch.cat([pool2, embs], dim=1).to(weight_dtype)
         text_embedding = torch.cat([encoder_hidden_states1, encoder_hidden_states2], dim=2).to(weight_dtype)
 
-        noise_pred = unet(noisy_latents, timesteps, text_embedding, vector_embedding)
+        noise_pred = unet(noisy_latents, timesteps, text_embedding, vector_embedding,
+                          encoder_attention_mask=encoder_attention_mask)
         return noise_pred
 
     def sample_images(
@@ -106,7 +117,7 @@ class SdxlTextualInversionTrainer(train_textual_inversion.TextualInversionTraine
 
             data = load_file(file)
         else:
-            data = torch.load(file, map_location="cpu")
+            data = torch.load(file, map_location="cpu", weights_only=True)
 
         emb_l = data.get("clip_l", None)  # ViT-L text encoder 1
         emb_g = data.get("clip_g", None)  # BiG-G text encoder 2

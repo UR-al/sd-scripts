@@ -8,7 +8,8 @@ from multiprocessing import Value
 from tqdm import tqdm
 
 import torch
-from library import deepspeed_utils
+from library import deepspeed_utils, strategy_base, strategy_sd
+from library.ti_embeddings import EmbeddingUpdates
 from library.device_utils import init_ipex, clean_memory_on_device
 
 init_ipex()
@@ -98,7 +99,43 @@ imagenet_style_templates_small = [
 ]
 
 
+XTI_LAYERS = ("IN01", "IN02", "IN04", "IN05", "IN07", "IN08", "MID", "OUT03", "OUT04",
+              "OUT05", "OUT06", "OUT07", "OUT08", "OUT09", "OUT10", "OUT11")
+
+
+def layer_input_ids(ids, placeholders, layer_ids):
+    """Expand already-tokenized prompts in layer order, preserving batch, chunk and token dimensions."""
+    width = len(placeholders)
+    if (not width or placeholders != list(range(placeholders[0], placeholders[0] + width))
+            or len(layer_ids) != len(XTI_LAYERS) * width
+            or layer_ids != list(range(layer_ids[0], layer_ids[0] + len(layer_ids)))):
+        raise ValueError("XTI needs contiguous placeholder and layer token IDs")
+    mask = (ids >= placeholders[0]) & (ids <= placeholders[-1])
+    offsets = torch.arange(len(XTI_LAYERS), device=ids.device, dtype=ids.dtype) * width + layer_ids[0] - placeholders[0]
+    return torch.where(mask, ids + offsets.view(-1, *([1] * ids.ndim)), ids)
+
+
+def sample_pipeline(placeholders, layer_ids, **kwargs):
+    pipeline = train_util.StableDiffusionLongPromptWeightingPipeline(**kwargs)
+    pipeline._xti_expand_ids = lambda ids: layer_input_ids(ids, placeholders, layer_ids)
+    return pipeline
+
+
+def apply_xti_forward(unet):
+    """Only the XTI model gets the layer-specific forward methods, including after an in-process run."""
+    from types import MethodType
+
+    unet.forward = MethodType(unet_forward_XTI, unet)
+    for module in unet.modules():
+        if isinstance(module, original_unet.CrossAttnDownBlock2D):
+            module.forward = MethodType(downblock_forward_XTI, module)
+        elif isinstance(module, original_unet.CrossAttnUpBlock2D):
+            module.forward = MethodType(upblock_forward_XTI, module)
+
+
 def train(args):
+    if not args.token_string or not args.token_string.strip() or args.num_vectors_per_token < 1:
+        raise ValueError("XTI requires --token_string and a positive --num_vectors_per_token")
     if args.output_name is None:
         args.output_name = args.token_string
     use_template = args.use_object_template or args.use_style_template
@@ -107,10 +144,6 @@ def train(args):
     train_util.verify_training_args(args)
     train_util.prepare_dataset_args(args, True)
 
-    if args.sample_every_n_steps is not None or args.sample_every_n_epochs is not None:
-        logger.warning(
-            "sample_every_n_steps and sample_every_n_epochs are not supported in this script currently / sample_every_n_stepsとsample_every_n_epochsは現在このスクリプトではサポートされていません"
-        )
     assert (
         args.dataset_class is None
     ), "dataset_class is not supported in this script currently / dataset_classは現在このスクリプトではサポートされていません"
@@ -119,7 +152,14 @@ def train(args):
 
     train_util.args_set_seed(args)
 
-    tokenizer = train_util.load_tokenizer(args)
+    tokenize_strategy = strategy_sd.SdTokenizeStrategy(args.v2, args.max_token_length, args.tokenizer_cache_dir)
+    strategy_base.TokenizeStrategy.set_strategy(tokenize_strategy)
+    tokenizer = tokenize_strategy.tokenizer
+    text_encoding_strategy = strategy_sd.SdTextEncodingStrategy(args.clip_skip)
+    strategy_base.TextEncodingStrategy.set_strategy(text_encoding_strategy)
+    strategy_base.LatentsCachingStrategy.set_strategy(strategy_sd.SdSdxlLatentsCachingStrategy(
+        True, args.cache_latents_to_disk, args.vae_batch_size, args.skip_cache_check, cache_dtype=args.cache_latents_dtype
+    ))
 
     # acceleratorを準備する
     logger.info("prepare accelerator")
@@ -134,6 +174,8 @@ def train(args):
     # Convert the init_word to token_id
     if args.init_word is not None:
         init_token_ids = tokenizer.encode(args.init_word, add_special_tokens=False)
+        if not init_token_ids:
+            raise ValueError("XTI --init_word must encode to at least one token")
         if len(init_token_ids) > 1 and len(init_token_ids) != args.num_vectors_per_token:
             logger.warning(
                 f"token length for init words is not same to num_vectors_per_token, init words is repeated or truncated / 初期化単語のトークン長がnum_vectors_per_tokenと合わないため、繰り返しまたは切り捨てが発生します: length {len(init_token_ids)}"
@@ -153,30 +195,12 @@ def train(args):
     assert min(token_ids) == token_ids[0] and token_ids[-1] == token_ids[0] + len(token_ids) - 1, f"token ids is not ordered"
     assert len(tokenizer) - 1 == token_ids[-1], f"token ids is not end of tokenize: {len(tokenizer)}"
 
-    token_strings_XTI = []
-    XTI_layers = [
-        "IN01",
-        "IN02",
-        "IN04",
-        "IN05",
-        "IN07",
-        "IN08",
-        "MID",
-        "OUT03",
-        "OUT04",
-        "OUT05",
-        "OUT06",
-        "OUT07",
-        "OUT08",
-        "OUT09",
-        "OUT10",
-        "OUT11",
-    ]
-    for layer_name in XTI_layers:
-        token_strings_XTI += [f"{t}_{layer_name}" for t in token_strings]
-
-    tokenizer.add_tokens(token_strings_XTI)
+    token_strings_XTI = [f"{token}_{layer}" for layer in XTI_LAYERS for token in token_strings]
+    if tokenizer.add_tokens(token_strings_XTI) != len(token_strings_XTI):
+        raise ValueError("Tokenizer already contains an XTI layer token")
     token_ids_XTI = tokenizer.convert_tokens_to_ids(token_strings_XTI)
+    if token_ids_XTI != list(range(token_ids[-1] + 1, len(tokenizer))):
+        raise ValueError("XTI layer IDs must be appended contiguously after placeholder IDs")
     logger.info(f"tokens are added (XTI): {token_ids_XTI}")
     # Resize the token embeddings as we are adding new special tokens to the tokenizer
     text_encoder.resize_token_embeddings(len(tokenizer))
@@ -185,20 +209,17 @@ def train(args):
     token_embeds = text_encoder.get_input_embeddings().weight.data
     if init_token_ids is not None:
         for i, token_id in enumerate(token_ids_XTI):
-            token_embeds[token_id] = token_embeds[init_token_ids[(i // 16) % len(init_token_ids)]]
+            token_embeds[token_id] = token_embeds[init_token_ids[(i % len(token_ids)) % len(init_token_ids)]]
             # logger.info(token_id, token_embeds[token_id].mean(), token_embeds[token_id].min())
 
     # load weights
     if args.weights is not None:
         embeddings = load_weights(args.weights)
-        assert len(token_ids) == len(
-            embeddings
-        ), f"num_vectors_per_token is mismatch for weights / 指定した重みとnum_vectors_per_tokenの値が異なります: {len(embeddings)}"
-        # logger.info(token_ids, embeddings.size())
-        for token_id, embedding in zip(token_ids_XTI, embeddings):
-            token_embeds[token_id] = embedding
-            # logger.info(token_id, token_embeds[token_id].mean(), token_embeds[token_id].min())
-        logger.info(f"weighs loaded")
+        expected = (len(token_ids_XTI), token_embeds.shape[1])
+        if tuple(embeddings.shape) != expected:
+            raise ValueError(f"XTI weights have shape {tuple(embeddings.shape)}, expected {expected}")
+        token_embeds[token_ids_XTI[0]:].copy_(embeddings)
+        logger.info("weights loaded")
 
     logger.info(f"create embeddings for {args.num_vectors_per_token} tokens, for {args.token_string}")
 
@@ -238,10 +259,11 @@ def train(args):
                 ]
             }
 
-    blueprint = blueprint_generator.generate(user_config, args, tokenizer=tokenizer)
+    blueprint = blueprint_generator.generate(user_config, args)
     train_dataset_group, val_dataset_group = config_util.generate_dataset_group_by_blueprint(blueprint.dataset_group)
-    train_dataset_group.enable_XTI(XTI_layers, token_strings=token_strings)
     current_epoch = Value("i", 0)
+    if hasattr(train_dataset_group, "attach_epoch_value"):
+        train_dataset_group.attach_epoch_value(current_epoch)
     current_step = Value("i", 0)
     ds_for_collator = train_dataset_group if args.max_data_loader_n_workers == 0 else None
     collator = train_util.collator_class(current_epoch, current_step, ds_for_collator)
@@ -282,9 +304,7 @@ def train(args):
 
     # モデルに xformers とか memory efficient attention を組み込む
     train_util.replace_unet_modules(unet, args.mem_eff_attn, args.xformers, args.sdpa)
-    original_unet.UNet2DConditionModel.forward = unet_forward_XTI
-    original_unet.CrossAttnDownBlock2D.forward = downblock_forward_XTI
-    original_unet.CrossAttnUpBlock2D.forward = upblock_forward_XTI
+    apply_xti_forward(unet)
 
     # 学習を準備する
     if cache_latents:
@@ -292,7 +312,7 @@ def train(args):
         vae.requires_grad_(False)
         vae.eval()
         with torch.no_grad():
-            train_dataset_group.cache_latents(vae, args.vae_batch_size, args.cache_latents_to_disk, accelerator.is_main_process)
+            train_dataset_group.new_cache_latents(vae, accelerator)
         vae.to("cpu")
         clean_memory_on_device(accelerator.device)
 
@@ -304,6 +324,9 @@ def train(args):
 
     # 学習に必要なクラスを準備する
     logger.info("prepare optimizer, data loader etc.")
+    train_dataset_group.set_current_strategies()
+    text_encoder.requires_grad_(False)
+    text_encoder.get_input_embeddings().requires_grad_(True)
     trainable_params = text_encoder.get_input_embeddings().parameters()
     _, _, optimizer = train_util.get_optimizer(args, trainable_params)
 
@@ -317,6 +340,7 @@ def train(args):
         collate_fn=collator,
         num_workers=n_workers,
         persistent_workers=args.persistent_data_loader_workers,
+        **train_util.dataloader_transfer_kwargs(args, n_workers),
     )
 
     # 学習ステップ数を計算する
@@ -339,17 +363,6 @@ def train(args):
         text_encoder, optimizer, train_dataloader, lr_scheduler
     )
 
-    index_no_updates = torch.arange(len(tokenizer)) < token_ids_XTI[0]
-    # logger.info(len(index_no_updates), torch.sum(index_no_updates))
-    orig_embeds_params = accelerator.unwrap_model(text_encoder).get_input_embeddings().weight.data.detach().clone()
-
-    # Freeze all parameters except for the token embeddings in text encoder
-    text_encoder.requires_grad_(True)
-    text_encoder.text_model.encoder.requires_grad_(False)
-    text_encoder.text_model.final_layer_norm.requires_grad_(False)
-    text_encoder.text_model.embeddings.position_embedding.requires_grad_(False)
-    # text_encoder.text_model.embeddings.token_embedding.requires_grad_(True)
-
     unet.requires_grad_(False)
     unet.to(accelerator.device, dtype=weight_dtype)
     if args.gradient_checkpointing:  # according to TI example in Diffusers, train is required
@@ -365,10 +378,15 @@ def train(args):
     # 実験的機能：勾配も含めたfp16学習を行う　PyTorchにパッチを当ててfp16でのgrad scaleを有効にする
     if args.full_fp16:
         train_util.patch_accelerator_for_fp16_training(accelerator)
+    if args.full_fp16 or args.full_bf16:
         text_encoder.to(weight_dtype)
 
     # resumeする
     train_util.resume_from_local_or_hf_if_specified(accelerator, args)
+    updates = EmbeddingUpdates(accelerator, [text_encoder], [token_ids_XTI])
+    output_mode = train_util.OptimizerOutputMode(optimizer, args, after_swap=updates.restore_frozen)
+    embeddings = updates.weights[0]
+    frozen_end = token_ids_XTI[0]
 
     # epoch数を計算する
     num_update_steps_per_epoch = math.ceil(len(train_dataloader) / args.gradient_accumulation_steps)
@@ -432,6 +450,15 @@ def train(args):
             logger.info(f"removing old checkpoint: {old_ckpt_file}")
             os.remove(old_ckpt_file)
 
+    def sample(epoch_number):
+        from functools import partial
+        train_util.sample_images_common(
+            partial(sample_pipeline, token_ids, token_ids_XTI), accelerator, args, epoch_number, global_step,
+            accelerator.device, vae, tokenizer, text_encoder, unet, prompt_replacement
+        )
+
+    output_mode.for_output(global_step)
+    sample(None)
     # training loop
     for epoch in range(num_train_epochs):
         logger.info("")
@@ -443,6 +470,7 @@ def train(args):
         loss_recorder = train_util.EMARecorder()
 
         for step, batch in enumerate(train_dataloader):
+            output_mode.train()
             current_step.value = global_step
             with accelerator.accumulate(text_encoder):
                 with torch.no_grad():
@@ -455,14 +483,12 @@ def train(args):
                 b_size = latents.shape[0]
 
                 # Get the text embedding for conditioning
-                input_ids = batch["input_ids"].to(accelerator.device)
-                # weight_dtype) use float instead of fp16/bf16 because text encoder is float
-                encoder_hidden_states = torch.stack(
-                    [
-                        train_util.get_hidden_states(args, s, tokenizer, text_encoder, weight_dtype)
-                        for s in torch.split(input_ids, 1, dim=1)
-                    ]
-                )
+                ids = batch["input_ids_list"][0].to(accelerator.device)
+                per_layer = layer_input_ids(ids, token_ids, token_ids_XTI)
+                encoder_hidden_states = torch.stack([
+                    text_encoding_strategy.encode_tokens(tokenize_strategy, [text_encoder], [layer])[0]
+                    for layer in per_layer
+                ]).to(dtype=weight_dtype)
 
                 # Sample noise, sample a random timestep for each image, and add noise to the latents,
                 # with noise offset and/or multires noise if specified
@@ -497,41 +523,25 @@ def train(args):
                 loss = loss.mean()  # 平均なのでbatch_sizeで割る必要なし
 
                 accelerator.backward(loss)
-                if accelerator.sync_gradients and args.max_grad_norm != 0.0:
-                    params_to_clip = text_encoder.get_input_embeddings().parameters()
-                    accelerator.clip_grad_norm_(params_to_clip, args.max_grad_norm)
-
-                optimizer.step()
+                updates.clip(args.max_grad_norm)
+                train_util.step_optimizer(optimizer, accelerator, loss)
                 lr_scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
-
-                # Let's make sure we don't update any embedding weights besides the newly added token
-                with torch.no_grad():
-                    accelerator.unwrap_model(text_encoder).get_input_embeddings().weight[index_no_updates] = orig_embeds_params[
-                        index_no_updates
-                    ]
+                updates.restore()
 
             # Checks if the accelerator has performed an optimization step behind the scenes
             if accelerator.sync_gradients:
                 rate_tracker.tick()
                 progress_bar.update(1)
                 global_step += 1
-                # TODO: fix sample_images
-                # train_util.sample_images(
-                #     accelerator, args, None, global_step, accelerator.device, vae, tokenizer, text_encoder, unet, prompt_replacement
-                # )
+                output_mode.for_output(global_step)
+                sample(None)
 
                 # 指定ステップごとにモデルを保存
                 if args.save_every_n_steps is not None and global_step % args.save_every_n_steps == 0:
                     accelerator.wait_for_everyone()
                     if accelerator.is_main_process:
-                        updated_embs = (
-                            accelerator.unwrap_model(text_encoder)
-                            .get_input_embeddings()
-                            .weight[token_ids_XTI]
-                            .data.detach()
-                            .clone()
-                        )
+                        updated_embs = embeddings[frozen_end:].detach()
 
                         ckpt_name = train_util.get_step_ckpt_name(args, "." + args.save_model_as, global_step)
                         save_model(ckpt_name, updated_embs, global_step, epoch)
@@ -567,14 +577,13 @@ def train(args):
             accelerator.log(logs, step=epoch + 1)
 
         accelerator.wait_for_everyone()
-
-        updated_embs = accelerator.unwrap_model(text_encoder).get_input_embeddings().weight[token_ids_XTI].data.detach().clone()
+        output_mode.for_output(global_step, epoch=epoch + 1)
 
         if args.save_every_n_epochs is not None:
             saving = (epoch + 1) % args.save_every_n_epochs == 0 and (epoch + 1) < num_train_epochs
             if accelerator.is_main_process and saving:
                 ckpt_name = train_util.get_epoch_ckpt_name(args, "." + args.save_model_as, epoch + 1)
-                save_model(ckpt_name, updated_embs, epoch + 1, global_step)
+                save_model(ckpt_name, embeddings[frozen_end:].detach(), global_step, epoch + 1)
 
                 remove_epoch_no = train_util.get_remove_epoch_no(args, epoch + 1)
                 if remove_epoch_no is not None:
@@ -584,13 +593,11 @@ def train(args):
                 if args.save_state:
                     train_util.save_and_remove_state_on_epoch_end(args, accelerator, epoch + 1)
 
-        # TODO: fix sample_images
-        # train_util.sample_images(
-        #     accelerator, args, epoch + 1, global_step, accelerator.device, vae, tokenizer, text_encoder, unet, prompt_replacement
-        # )
+        sample(epoch + 1)
 
         # end of epoch
 
+    output_mode.for_output(global_step, final=True)
     is_main_process = accelerator.is_main_process
     if is_main_process:
         text_encoder = accelerator.unwrap_model(text_encoder)
@@ -600,7 +607,7 @@ def train(args):
     if is_main_process and (args.save_state or args.save_state_on_train_end):
         train_util.save_state_on_train_end(args, accelerator)
 
-    updated_embs = text_encoder.get_input_embeddings().weight[token_ids_XTI].data.detach().clone()
+    updated_embs = embeddings[frozen_end:].detach()
 
     del accelerator  # この後メモリを使うのでこれは消す
 
@@ -612,58 +619,33 @@ def train(args):
 
 
 def save_weights(file, updated_embs, save_dtype):
-    updated_embs = updated_embs.reshape(16, -1, updated_embs.shape[-1])
-    updated_embs = updated_embs.chunk(16)
-    XTI_layers = [
-        "IN01",
-        "IN02",
-        "IN04",
-        "IN05",
-        "IN07",
-        "IN08",
-        "MID",
-        "OUT03",
-        "OUT04",
-        "OUT05",
-        "OUT06",
-        "OUT07",
-        "OUT08",
-        "OUT09",
-        "OUT10",
-        "OUT11",
-    ]
-    state_dict = {}
-    for i, layer_name in enumerate(XTI_layers):
-        state_dict[layer_name] = updated_embs[i].squeeze(0).detach().clone().to("cpu").to(save_dtype)
-
-    # if save_dtype is not None:
-    #     for key in list(state_dict.keys()):
-    #         v = state_dict[key]
-    #         v = v.detach().clone().to("cpu").to(save_dtype)
-    #         state_dict[key] = v
-
-    if os.path.splitext(file)[1] == ".safetensors":
+    if updated_embs.ndim != 2 or updated_embs.shape[0] == 0 or updated_embs.shape[0] % len(XTI_LAYERS):
+        raise ValueError("XTI weights require an equal, nonzero number of vectors for each layer")
+    rows = updated_embs.detach().to(device="cpu", dtype=save_dtype).reshape(len(XTI_LAYERS), -1, updated_embs.shape[-1])
+    state_dict = {name: layer.contiguous().clone() for name, layer in zip(XTI_LAYERS, rows)}
+    if os.path.splitext(file)[1].lower() == ".safetensors":
         from safetensors.torch import save_file
 
         save_file(state_dict, file)
     else:
-        torch.save(state_dict, file)  # can be loaded in Web UI
+        torch.save(state_dict, file)
 
 
 def load_weights(file):
-    if os.path.splitext(file)[1] == ".safetensors":
+    if os.path.splitext(file)[1].lower() == ".safetensors":
         from safetensors.torch import load_file
 
         data = load_file(file)
     else:
-        raise ValueError(f"NOT XTI: {file}")
+        data = torch.load(file, map_location="cpu", weights_only=True)
 
-    if len(data.values()) != 16:
-        raise ValueError(f"NOT XTI: {file}")
-
-    emb = torch.concat([x for x in data.values()])
-
-    return emb
+    if not isinstance(data, dict) or set(data) != set(XTI_LAYERS):
+        raise ValueError(f"Expected all 16 XTI layers in {file}")
+    layers = [data[name] for name in XTI_LAYERS]
+    if any(not torch.is_tensor(layer) or layer.ndim != 2 or 0 in layer.shape
+           or not layer.is_floating_point() or layer.shape != layers[0].shape for layer in layers):
+        raise ValueError(f"Invalid or inconsistent XTI layer shapes in {file}")
+    return torch.cat(layers)
 
 
 def setup_parser() -> argparse.ArgumentParser:
@@ -673,7 +655,7 @@ def setup_parser() -> argparse.ArgumentParser:
     train_util.add_sd_models_arguments(parser)
     sai_model_spec.add_model_spec_arguments(parser)
     train_util.add_dataset_arguments(parser, True, True, False)
-    train_util.add_training_arguments(parser, True)
+    train_util.add_training_arguments(parser, True, with_dataloader=True)
     train_util.add_masked_loss_arguments(parser)
     deepspeed_utils.add_deepspeed_arguments(parser)
     train_util.add_optimizer_arguments(parser)

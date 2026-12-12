@@ -17,6 +17,7 @@ init_ipex()
 from diffusers import DDPMScheduler
 from transformers import CLIPTokenizer
 from library import deepspeed_utils, model_util, strategy_base, strategy_sd, sai_model_spec
+from library.ti_embeddings import EmbeddingUpdates
 
 import library.train_util as train_util
 import library.huggingface_util as huggingface_util
@@ -94,6 +95,33 @@ imagenet_style_templates_small = [
 ]
 
 
+@torch.no_grad()
+def apply_token_embeddings(token_ids_list, embeddings_list, token_embeds_list):
+    """Validate every available encoder before writing. SDXL files can contain just clip_l or clip_g."""
+    if not (len(token_ids_list) == len(embeddings_list) == len(token_embeds_list)):
+        raise ValueError("Text encoder counts do not match the supplied embeddings")
+    pending = []
+    for index, (ids, weights, target) in enumerate(zip(token_ids_list, embeddings_list, token_embeds_list)):
+        if weights is None:
+            continue
+        if weights.ndim == 1:
+            weights = weights.unsqueeze(0)
+        if weights.ndim != 2 or weights.shape[0] != len(ids):
+            raise ValueError(f"Text encoder {index + 1}: num_vectors_per_token={len(ids)}, got shape {tuple(weights.shape)}")
+        if weights.shape[1] != target.shape[1]:
+            raise ValueError(f"Text encoder {index + 1}: expected embedding width {target.shape[1]}, got {weights.shape[1]}")
+        pending.append((ids, weights, target))
+    if not pending:
+        raise ValueError("No token embeddings were supplied")
+    for ids, weights, target in pending:
+        target[ids] = weights.to(device=target.device, dtype=target.dtype)
+
+
+def current_embeddings(accelerator, text_encoders, token_ids_list):
+    return [accelerator.unwrap_model(encoder).get_input_embeddings().weight.detach()[ids].clone()
+            for encoder, ids in zip(text_encoders, token_ids_list)]
+
+
 class TextualInversionTrainer:
     def __init__(self):
         self.vae_scale_factor = 0.18215
@@ -131,7 +159,13 @@ class TextualInversionTrainer:
     def get_models_for_text_encoding(self, args, accelerator, text_encoders) -> List[Any]:
         return text_encoders
 
-    def call_unet(self, args, accelerator, unet, noisy_latents, timesteps, text_conds, batch, weight_dtype):
+    def encode_batch(self, args, accelerator, strategy, tokenize_strategy, text_encoders, batch):
+        ids = [tokens.to(accelerator.device) for tokens in batch["input_ids_list"]]
+        models = self.get_models_for_text_encoding(args, accelerator, text_encoders)
+        return strategy.encode_tokens(tokenize_strategy, models, ids), None
+
+    def call_unet(self, args, accelerator, unet, noisy_latents, timesteps, text_conds, batch, weight_dtype,
+                  encoder_attention_mask=None):
         noise_pred = unet(noisy_latents, timesteps, text_conds[0]).sample
         return noise_pred
 
@@ -184,6 +218,8 @@ class TextualInversionTrainer:
         return [emb]
 
     def train(self, args):
+        if not args.token_string or not args.token_string.strip() or args.num_vectors_per_token < 1:
+            raise ValueError('Textual inversion requires --token_string and a positive --num_vectors_per_token')
         if args.output_name is None:
             args.output_name = args.token_string
         use_template = args.use_object_template or args.use_style_template
@@ -220,6 +256,8 @@ class TextualInversionTrainer:
         if args.init_word is not None:
             for i, tokenizer in enumerate(tokenizers):
                 init_token_ids = tokenizer.encode(args.init_word, add_special_tokens=False)
+                if not init_token_ids:
+                    raise ValueError('Textual inversion --init_word must encode to at least one token')
                 if len(init_token_ids) > 1 and len(init_token_ids) != args.num_vectors_per_token:
                     accelerator.print(
                         f"token length for init words is not same to num_vectors_per_token, init words is repeated or truncated / "
@@ -269,15 +307,8 @@ class TextualInversionTrainer:
         # load weights
         if args.weights is not None:
             embeddings_list = self.load_weights(args.weights)
-            assert len(token_ids) == len(
-                embeddings_list[0]
-            ), f"num_vectors_per_token is mismatch for weights / 指定した重みとnum_vectors_per_tokenの値が異なります: {len(embeddings)}"
-            # accelerator.print(token_ids, embeddings.size())
-            for token_ids, embeddings, token_embeds in zip(token_ids_list, embeddings_list, token_embeds_list):
-                for token_id, embedding in zip(token_ids, embeddings):
-                    token_embeds[token_id] = embedding
-                    # accelerator.print(token_id, token_embeds[token_id].mean(), token_embeds[token_id].min())
-            accelerator.print(f"weighs loaded")
+            apply_token_embeddings(token_ids_list, embeddings_list, token_embeds_list)
+            accelerator.print("weights loaded")
 
         accelerator.print(f"create embeddings for {args.num_vectors_per_token} tokens, for {args.token_string}")
 
@@ -331,6 +362,8 @@ class TextualInversionTrainer:
         self.assert_extra_args(args, train_dataset_group, val_dataset_group)
 
         current_epoch = Value("i", 0)
+        if hasattr(train_dataset_group, "attach_epoch_value"):
+            train_dataset_group.attach_epoch_value(current_epoch)
         current_step = Value("i", 0)
         ds_for_collator = train_dataset_group if args.max_data_loader_n_workers == 0 else None
         collator = train_util.collator_class(current_epoch, current_step, ds_for_collator)
@@ -396,6 +429,8 @@ class TextualInversionTrainer:
         accelerator.print("prepare optimizer, data loader etc.")
         trainable_params = []
         for text_encoder in text_encoders:
+            text_encoder.requires_grad_(False)
+            text_encoder.get_input_embeddings().requires_grad_(True)
             trainable_params += text_encoder.get_input_embeddings().parameters()
         _, _, optimizer = train_util.get_optimizer(args, trainable_params)
 
@@ -413,6 +448,7 @@ class TextualInversionTrainer:
             collate_fn=collator,
             num_workers=n_workers,
             persistent_workers=args.persistent_data_loader_workers,
+            **train_util.dataloader_transfer_kwargs(args, n_workers),
         )
 
         # 学習ステップ数を計算する
@@ -433,24 +469,6 @@ class TextualInversionTrainer:
         # acceleratorがなんかよろしくやってくれるらしい
         optimizer, train_dataloader, lr_scheduler = accelerator.prepare(optimizer, train_dataloader, lr_scheduler)
         text_encoders = [accelerator.prepare(text_encoder) for text_encoder in text_encoders]
-
-        index_no_updates_list = []
-        orig_embeds_params_list = []
-        for tokenizer, token_ids, text_encoder in zip(tokenizers, token_ids_list, text_encoders):
-            index_no_updates = torch.arange(len(tokenizer)) < token_ids[0]
-            index_no_updates_list.append(index_no_updates)
-
-            # accelerator.print(len(index_no_updates), torch.sum(index_no_updates))
-            orig_embeds_params = accelerator.unwrap_model(text_encoder).get_input_embeddings().weight.data.detach().clone()
-            orig_embeds_params_list.append(orig_embeds_params)
-
-            # Freeze all parameters except for the token embeddings in text encoder
-            text_encoder.requires_grad_(True)
-            unwrapped_text_encoder = accelerator.unwrap_model(text_encoder)
-            unwrapped_text_encoder.text_model.encoder.requires_grad_(False)
-            unwrapped_text_encoder.text_model.final_layer_norm.requires_grad_(False)
-            unwrapped_text_encoder.text_model.embeddings.position_embedding.requires_grad_(False)
-            # text_encoder.text_model.embeddings.token_embedding.requires_grad_(True)
 
         unet.requires_grad_(False)
         unet.to(accelerator.device, dtype=weight_dtype)
@@ -479,6 +497,8 @@ class TextualInversionTrainer:
 
         # resumeする
         train_util.resume_from_local_or_hf_if_specified(accelerator, args)
+        updates = EmbeddingUpdates(accelerator, text_encoders, token_ids_list)
+        output_mode = train_util.OptimizerOutputMode(optimizer, args, after_swap=updates.restore_frozen)
 
         # epoch数を計算する
         num_update_steps_per_epoch = math.ceil(len(train_dataloader) / args.gradient_accumulation_steps)
@@ -545,6 +565,7 @@ class TextualInversionTrainer:
                 os.remove(old_ckpt_file)
 
         # For --sample_at_first
+        output_mode.for_output(0)
         self.sample_images(
             accelerator,
             args,
@@ -572,8 +593,9 @@ class TextualInversionTrainer:
             loss_recorder = train_util.EMARecorder()
 
             for step, batch in enumerate(train_dataloader):
+                output_mode.train()
                 current_step.value = global_step
-                with accelerator.accumulate(text_encoders[0]):
+                with accelerator.accumulate(*text_encoders):
                     with torch.no_grad():
                         if "latents" in batch and batch["latents"] is not None:
                             latents = batch["latents"].to(accelerator.device).to(dtype=weight_dtype)
@@ -594,9 +616,8 @@ class TextualInversionTrainer:
                             )
 
                     # Get the text embedding for conditioning
-                    input_ids = [ids.to(accelerator.device) for ids in batch["input_ids_list"]]
-                    text_encoder_conds = text_encoding_strategy.encode_tokens(
-                        tokenize_strategy, self.get_models_for_text_encoding(args, accelerator, text_encoders), input_ids
+                    text_encoder_conds, encoder_mask = self.encode_batch(
+                        args, accelerator, text_encoding_strategy, tokenize_strategy, text_encoders, batch
                     )
                     if args.full_fp16:
                         text_encoder_conds = [c.to(weight_dtype) for c in text_encoder_conds]
@@ -613,7 +634,8 @@ class TextualInversionTrainer:
                     # Predict the noise residual
                     with accelerator.autocast():
                         noise_pred = self.call_unet(
-                            args, accelerator, unet, noisy_latents, timesteps, text_encoder_conds, batch, weight_dtype
+                            args, accelerator, unet, noisy_latents, timesteps, text_encoder_conds, batch, weight_dtype,
+                            encoder_attention_mask=encoder_mask,
                         )
 
                     if args.v_parameterization:
@@ -643,30 +665,18 @@ class TextualInversionTrainer:
                     loss = loss.mean()  # 平均なのでbatch_sizeで割る必要なし
 
                     accelerator.backward(loss)
-                    if accelerator.sync_gradients and args.max_grad_norm != 0.0:
-                        params_to_clip = accelerator.unwrap_model(text_encoder).get_input_embeddings().parameters()
-                        accelerator.clip_grad_norm_(params_to_clip, args.max_grad_norm)
-
-                    optimizer.step()
+                    updates.clip(args.max_grad_norm)
+                    train_util.step_optimizer(optimizer, accelerator, loss)
                     lr_scheduler.step()
                     optimizer.zero_grad(set_to_none=True)
-
-                    # Let's make sure we don't update any embedding weights besides the newly added token
-                    with torch.no_grad():
-                        for text_encoder, orig_embeds_params, index_no_updates in zip(
-                            text_encoders, orig_embeds_params_list, index_no_updates_list
-                        ):
-                            # if full_fp16/bf16, input_embeddings_weight is fp16/bf16, orig_embeds_params is fp32
-                            input_embeddings_weight = accelerator.unwrap_model(text_encoder).get_input_embeddings().weight
-                            input_embeddings_weight[index_no_updates] = orig_embeds_params.to(input_embeddings_weight.dtype)[
-                                index_no_updates
-                            ]
+                    updates.restore()
 
                 # Checks if the accelerator has performed an optimization step behind the scenes
                 if accelerator.sync_gradients:
                     rate_tracker.tick()
                     progress_bar.update(1)
                     global_step += 1
+                    output_mode.for_output(global_step)
 
                     self.sample_images(
                         accelerator,
@@ -685,16 +695,7 @@ class TextualInversionTrainer:
                     if args.save_every_n_steps is not None and global_step % args.save_every_n_steps == 0:
                         accelerator.wait_for_everyone()
                         if accelerator.is_main_process:
-                            updated_embs_list = []
-                            for text_encoder, token_ids in zip(text_encoders, token_ids_list):
-                                updated_embs = (
-                                    accelerator.unwrap_model(text_encoder)
-                                    .get_input_embeddings()
-                                    .weight[token_ids]
-                                    .data.detach()
-                                    .clone()
-                                )
-                                updated_embs_list.append(updated_embs)
+                            updated_embs_list = current_embeddings(accelerator, text_encoders, token_ids_list)
 
                             ckpt_name = train_util.get_step_ckpt_name(args, "." + args.save_model_as, global_step)
                             save_model(ckpt_name, updated_embs_list, global_step, epoch)
@@ -730,17 +731,14 @@ class TextualInversionTrainer:
                 accelerator.log(logs, step=epoch + 1)
 
             accelerator.wait_for_everyone()
-
-            updated_embs_list = []
-            for text_encoder, token_ids in zip(text_encoders, token_ids_list):
-                updated_embs = accelerator.unwrap_model(text_encoder).get_input_embeddings().weight[token_ids].data.detach().clone()
-                updated_embs_list.append(updated_embs)
+            output_mode.for_output(global_step, epoch=epoch + 1)
 
             if args.save_every_n_epochs is not None:
                 saving = (epoch + 1) % args.save_every_n_epochs == 0 and (epoch + 1) < num_train_epochs
                 if accelerator.is_main_process and saving:
+                    updated_embs_list = current_embeddings(accelerator, text_encoders, token_ids_list)
                     ckpt_name = train_util.get_epoch_ckpt_name(args, "." + args.save_model_as, epoch + 1)
-                    save_model(ckpt_name, updated_embs_list, epoch + 1, global_step)
+                    save_model(ckpt_name, updated_embs_list, global_step, epoch + 1)
 
                     remove_epoch_no = train_util.get_remove_epoch_no(args, epoch + 1)
                     if remove_epoch_no is not None:
@@ -766,10 +764,10 @@ class TextualInversionTrainer:
 
             # end of epoch
 
+        output_mode.for_output(global_step, final=True)
         is_main_process = accelerator.is_main_process
         if is_main_process:
-            text_encoder = accelerator.unwrap_model(text_encoder)
-            updated_embs = text_encoder.get_input_embeddings().weight[token_ids].data.detach().clone()
+            updated_embs_list = current_embeddings(accelerator, text_encoders, token_ids_list)
 
         accelerator.end_training()
 
@@ -790,7 +788,7 @@ def setup_parser() -> argparse.ArgumentParser:
     train_util.add_sd_models_arguments(parser)
     sai_model_spec.add_model_spec_arguments(parser)
     train_util.add_dataset_arguments(parser, True, True, False)
-    train_util.add_training_arguments(parser, True)
+    train_util.add_training_arguments(parser, True, with_dataloader=True)
     train_util.add_masked_loss_arguments(parser)
     deepspeed_utils.add_deepspeed_arguments(parser)
     train_util.add_optimizer_arguments(parser)

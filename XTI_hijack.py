@@ -3,7 +3,6 @@ from library.device_utils import init_ipex
 init_ipex()
 
 from typing import Union, List, Optional, Dict, Any, Tuple
-from diffusers.models.unet_2d_condition import UNet2DConditionOutput
 
 from library.original_unet import SampleOutput
 
@@ -132,18 +131,9 @@ def downblock_forward_XTI(
     for resnet, attn in zip(self.resnets, self.attentions):
         if self.training and self.gradient_checkpointing:
 
-            def create_custom_forward(module, return_dict=None):
-                def custom_forward(*inputs):
-                    if return_dict is not None:
-                        return module(*inputs, return_dict=return_dict)
-                    else:
-                        return module(*inputs)
-
-                return custom_forward
-
-            hidden_states = torch.utils.checkpoint.checkpoint(create_custom_forward(resnet), hidden_states, temb)
+            hidden_states = torch.utils.checkpoint.checkpoint(resnet, hidden_states, temb, use_reentrant=False)
             hidden_states = torch.utils.checkpoint.checkpoint(
-                create_custom_forward(attn, return_dict=False), hidden_states, encoder_hidden_states[i]
+                attn, hidden_states, encoder_hidden_states=encoder_hidden_states[i], return_dict=False, use_reentrant=False
             )[0]
         else:
             hidden_states = resnet(hidden_states, temb)
@@ -178,18 +168,9 @@ def upblock_forward_XTI(
 
         if self.training and self.gradient_checkpointing:
 
-            def create_custom_forward(module, return_dict=None):
-                def custom_forward(*inputs):
-                    if return_dict is not None:
-                        return module(*inputs, return_dict=return_dict)
-                    else:
-                        return module(*inputs)
-
-                return custom_forward
-
-            hidden_states = torch.utils.checkpoint.checkpoint(create_custom_forward(resnet), hidden_states, temb)
+            hidden_states = torch.utils.checkpoint.checkpoint(resnet, hidden_states, temb, use_reentrant=False)
             hidden_states = torch.utils.checkpoint.checkpoint(
-                create_custom_forward(attn, return_dict=False), hidden_states, encoder_hidden_states[i]
+                attn, hidden_states, encoder_hidden_states=encoder_hidden_states[i], return_dict=False, use_reentrant=False
             )[0]
         else:
             hidden_states = resnet(hidden_states, temb)

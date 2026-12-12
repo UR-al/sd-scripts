@@ -220,6 +220,12 @@ def get_unweighted_text_embeddings(
     When the length of tokens is a multiple of the capacity of the text encoder,
     it should be split into chunks and sent to the text encoder individually.
     """
+    # XTI supplies one token sequence per U-Net layer. Batch them through the same
+    # chunking and CLIP skip logic, then restore the layer dimension for weighting.
+    expand_layers = getattr(pipe, "_xti_expand_ids", None)
+    if expand_layers is not None:
+        expanded = expand_layers(text_input)
+        text_input = expanded.flatten(0, 1)
     max_embeddings_multiples = (text_input.shape[1] - 2) // (chunk_length - 2)
     if max_embeddings_multiples > 1:
         text_embeddings = []
@@ -265,6 +271,8 @@ def get_unweighted_text_embeddings(
             enc_out = pipe.text_encoder(text_input, output_hidden_states=True, return_dict=True)
             text_embeddings = enc_out["hidden_states"][-clip_skip]
             text_embeddings = pipe.text_encoder.text_model.final_layer_norm(text_embeddings)
+    if expand_layers is not None:
+        text_embeddings = text_embeddings.unflatten(0, expanded.shape[:2])
     return text_embeddings
 
 
@@ -606,6 +614,11 @@ class StableDiffusionLongPromptWeightingPipeline(StableDiffusionPipeline):
             max_embeddings_multiples=max_embeddings_multiples,
             clip_skip=self.custom_clip_skip,
         )
+        if text_embeddings.ndim == 4:
+            # [layer, batch, sequence, hidden]. Keep negative then positive in each layer.
+            if do_classifier_free_guidance:
+                text_embeddings = torch.cat([uncond_embeddings, text_embeddings], dim=1)
+            return text_embeddings.repeat_interleave(num_images_per_prompt, dim=1)
         bs_embed, seq_len, _ = text_embeddings.shape
         text_embeddings = text_embeddings.repeat(1, num_images_per_prompt, 1)
         text_embeddings = text_embeddings.view(bs_embed * num_images_per_prompt, seq_len, -1)
