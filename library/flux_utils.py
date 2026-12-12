@@ -8,7 +8,7 @@ import torch
 from accelerate import init_empty_weights
 from safetensors import safe_open
 from safetensors.torch import load_file
-from transformers import CLIPConfig, CLIPTextModel, T5Config, T5EncoderModel
+from transformers import CLIPTextConfig, CLIPTextModel, T5Config, T5EncoderModel
 
 from library.utils import setup_logging
 
@@ -295,105 +295,39 @@ class _DummyVAE(torch.nn.Module):
         return x
 
 
+CLIP_L_ACTIVATIONS = ("gelu", "quick_gelu")
+DEFAULT_CLIP_L_ACTIVATION = "gelu"  # Retain this fork's existing checkpoints and pooled embeddings.
+
+
+def add_clip_l_activation_argument(parser):
+    parser.add_argument(
+        "--flux_clip_l_activation", choices=CLIP_L_ACTIVATIONS, default=DEFAULT_CLIP_L_ACTIVATION,
+        help="FLUX CLIP-L activation. Use quick_gelu for OpenAI CLIP-L/14, gelu to reproduce older runs. "
+             "The two options keep separate text encoder caches.",
+    )
+
+
 def load_clip_l(
     ckpt_path: Optional[str],
     dtype: torch.dtype,
     device: Union[str, torch.device],
     disable_mmap: bool = False,
     state_dict: Optional[dict] = None,
+    *,
+    activation: str = DEFAULT_CLIP_L_ACTIVATION,
 ) -> CLIPTextModel:
-    logger.info("Building CLIP-L")
-    CLIPL_CONFIG = {
-        "_name_or_path": "clip-vit-large-patch14/",
-        "architectures": ["CLIPModel"],
-        "initializer_factor": 1.0,
-        "logit_scale_init_value": 2.6592,
-        "model_type": "clip",
-        "projection_dim": 768,
-        # "text_config": {
-        "_name_or_path": "",
-        "add_cross_attention": False,
-        "architectures": None,
-        "attention_dropout": 0.0,
-        "bad_words_ids": None,
-        "bos_token_id": 0,
-        "chunk_size_feed_forward": 0,
-        "cross_attention_hidden_size": None,
-        "decoder_start_token_id": None,
-        "diversity_penalty": 0.0,
-        "do_sample": False,
-        "dropout": 0.0,
-        "early_stopping": False,
-        "encoder_no_repeat_ngram_size": 0,
-        "eos_token_id": 2,
-        "finetuning_task": None,
-        "forced_bos_token_id": None,
-        "forced_eos_token_id": None,
-        "hidden_act": "quick_gelu",
-        "hidden_size": 768,
-        "id2label": {"0": "LABEL_0", "1": "LABEL_1"},
-        "initializer_factor": 1.0,
-        "initializer_range": 0.02,
-        "intermediate_size": 3072,
-        "is_decoder": False,
-        "is_encoder_decoder": False,
-        "label2id": {"LABEL_0": 0, "LABEL_1": 1},
-        "layer_norm_eps": 1e-05,
-        "length_penalty": 1.0,
-        "max_length": 20,
-        "max_position_embeddings": 77,
-        "min_length": 0,
-        "model_type": "clip_text_model",
-        "no_repeat_ngram_size": 0,
-        "num_attention_heads": 12,
-        "num_beam_groups": 1,
-        "num_beams": 1,
-        "num_hidden_layers": 12,
-        "num_return_sequences": 1,
-        "output_attentions": False,
-        "output_hidden_states": False,
-        "output_scores": False,
-        "pad_token_id": 1,
-        "prefix": None,
-        "problem_type": None,
-        "projection_dim": 768,
-        "pruned_heads": {},
-        "remove_invalid_values": False,
-        "repetition_penalty": 1.0,
-        "return_dict": True,
-        "return_dict_in_generate": False,
-        "sep_token_id": None,
-        "task_specific_params": None,
-        "temperature": 1.0,
-        "tie_encoder_decoder": False,
-        "tie_word_embeddings": True,
-        "tokenizer_class": None,
-        "top_k": 50,
-        "top_p": 1.0,
-        "torch_dtype": None,
-        "torchscript": False,
-        "transformers_version": "4.16.0.dev0",
-        "use_bfloat16": False,
-        "vocab_size": 49408,
-        "hidden_act": "gelu",
-        "hidden_size": 1280,
-        "intermediate_size": 5120,
-        "num_attention_heads": 20,
-        "num_hidden_layers": 32,
-        # },
-        # "text_config_dict": {
-        "hidden_size": 768,
-        "intermediate_size": 3072,
-        "num_attention_heads": 12,
-        "num_hidden_layers": 12,
-        "projection_dim": 768,
-        # },
-        # "torch_dtype": "float32",
-        # "transformers_version": None,
-    }
-    config = CLIPConfig(**CLIPL_CONFIG)
+    if activation not in CLIP_L_ACTIVATIONS:
+        raise ValueError(f"Unknown FLUX CLIP-L activation: {activation!r}")
+    logger.info("Building CLIP-L with %s", activation)
+    # Pooled CLIP-L embeddings use the CLIP text model's historical EOS=2 (argmax) behavior.
+    config = CLIPTextConfig(
+        vocab_size=49408, hidden_size=768, intermediate_size=3072, num_hidden_layers=12,
+        num_attention_heads=12, max_position_embeddings=77, projection_dim=768,
+        hidden_act=activation, layer_norm_eps=1e-5, attention_dropout=0.0,
+        pad_token_id=1, bos_token_id=0, eos_token_id=2,
+    )
     with init_empty_weights():
-        clip = CLIPTextModel._from_config(config)
+        clip = CLIPTextModel(config)
 
     if state_dict is not None:
         sd = state_dict
@@ -463,6 +397,29 @@ def load_t5xxl(
 def get_t5xxl_actual_dtype(t5xxl: T5EncoderModel) -> torch.dtype:
     # nn.Embedding is the first layer, but it could be casted to bfloat16 or float32
     return t5xxl.encoder.block[0].layer[0].SelfAttention.q.weight.dtype
+
+
+def prepare_t5xxl_fp8(text_encoder, te_weight_dtype, weight_dtype):
+    """Keep norms and embeddings in the compute dtype and avoid explicit fp8 activation casts."""
+    if get_t5xxl_actual_dtype(text_encoder) == torch.float8_e4m3fn and text_encoder.dtype == weight_dtype:
+        logger.info("T5XXL already prepared for fp8")
+        return
+
+    def gated_forward(module):
+        def forward(hidden_states):
+            hidden_gelu = module.act(module.wi_0(hidden_states))
+            hidden_linear = module.wi_1(hidden_states)
+            return module.wo(module.dropout(hidden_gelu * hidden_linear))
+
+        return forward
+
+    logger.info(f"prepare T5XXL for fp8: set to {te_weight_dtype}, set embeddings to {weight_dtype}, add hooks")
+    text_encoder.to(te_weight_dtype)
+    for module in text_encoder.modules():
+        if module.__class__.__name__ in ("T5LayerNorm", "Embedding"):
+            module.to(weight_dtype)
+        elif module.__class__.__name__ == "T5DenseGatedActDense":
+            module.forward = gated_forward(module)
 
 
 def prepare_img_ids(batch_size: int, packed_latent_height: int, packed_latent_width: int):
@@ -542,7 +499,6 @@ BFL_TO_DIFFUSERS_MAP = {
     "single_blocks.().linear2.weight": ["proj_out.weight"],
     "single_blocks.().norm.query_norm.scale": ["attn.norm_q.weight"],
     "single_blocks.().norm.key_norm.scale": ["attn.norm_k.weight"],
-    "single_blocks.().linear2.weight": ["proj_out.weight"],
     "single_blocks.().linear2.bias": ["proj_out.bias"],
     "final_layer.linear.weight": ["proj_out.weight"],
     "final_layer.linear.bias": ["proj_out.bias"],

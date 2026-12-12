@@ -157,10 +157,7 @@ def train(args):
     if args.debug_dataset:
         if args.cache_text_encoder_outputs:
             strategy_base.TextEncoderOutputsCachingStrategy.set_strategy(
-                strategy_flux.FluxTextEncoderOutputsCachingStrategy(
-                    args.cache_text_encoder_outputs_to_disk, args.text_encoder_batch_size, args.skip_cache_check, False,
-                    cache_dtype=getattr(args, "cache_text_encoder_outputs_dtype", "auto"),
-                )
+                strategy_flux.FluxTextEncoderOutputsCachingStrategy.from_args(args)
             )
         t5xxl_max_token_length = (
             args.t5xxl_max_token_length if args.t5xxl_max_token_length is not None else (256 if is_schnell else 512)
@@ -223,7 +220,9 @@ def train(args):
     strategy_base.TokenizeStrategy.set_strategy(flux_tokenize_strategy)
 
     # load clip_l, t5xxl for caching text encoder outputs
-    clip_l = flux_utils.load_clip_l(args.clip_l, weight_dtype, "cpu", args.disable_mmap_load_safetensors)
+    clip_l = flux_utils.load_clip_l(
+        args.clip_l, weight_dtype, "cpu", args.disable_mmap_load_safetensors, activation=args.flux_clip_l_activation
+    )
     t5xxl = flux_utils.load_t5xxl(args.t5xxl, weight_dtype, "cpu", args.disable_mmap_load_safetensors)
     clip_l.eval()
     t5xxl.eval()
@@ -240,10 +239,7 @@ def train(args):
         clip_l.to(accelerator.device)
         t5xxl.to(accelerator.device)
 
-        text_encoder_caching_strategy = strategy_flux.FluxTextEncoderOutputsCachingStrategy(
-            args.cache_text_encoder_outputs_to_disk, args.text_encoder_batch_size, False, False, args.apply_t5_attn_mask,
-            cache_dtype=getattr(args, "cache_text_encoder_outputs_dtype", "auto")
-        )
+        text_encoder_caching_strategy = strategy_flux.FluxTextEncoderOutputsCachingStrategy.from_args(args)
         strategy_base.TextEncoderOutputsCachingStrategy.set_strategy(text_encoder_caching_strategy)
 
         with accelerator.autocast():

@@ -24,11 +24,9 @@ import logging
 logger = logging.getLogger(__name__)
 
 
-def set_tokenize_strategy(is_sd: bool, is_sdxl: bool, is_flux: bool, args: argparse.Namespace) -> None:
-    if is_flux:
-        _, is_schnell, _ = flux_utils.check_flux_state_dict_diffusers_schnell(args.pretrained_model_name_or_path)
-    else:
-        is_schnell = False
+def set_tokenize_strategy(is_sd: bool, is_sdxl: bool, is_flux: bool, args: argparse.Namespace):
+    if is_sdxl and is_flux:
+        raise ValueError("Choose only one of --sdxl or --flux")
 
     if is_sd:
         tokenize_strategy = strategy_sd.SdTokenizeStrategy(args.v2, args.max_token_length, args.tokenizer_cache_dir)
@@ -36,6 +34,7 @@ def set_tokenize_strategy(is_sd: bool, is_sdxl: bool, is_flux: bool, args: argpa
         tokenize_strategy = strategy_sdxl.SdxlTokenizeStrategy(args.max_token_length, args.tokenizer_cache_dir)
     else:
         if args.t5xxl_max_token_length is None:
+            _, is_schnell, _, _ = flux_utils.analyze_checkpoint_state(args.pretrained_model_name_or_path)
             if is_schnell:
                 t5xxl_max_token_length = 256
             else:

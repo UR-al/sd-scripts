@@ -73,8 +73,8 @@ class Sd3TextEncodingStrategy(TextEncodingStrategy):
         tokenize_strategy: TokenizeStrategy,
         models: List[Any],
         tokens: List[torch.Tensor],
-        apply_lg_attn_mask: Optional[bool] = False,
-        apply_t5_attn_mask: Optional[bool] = False,
+        apply_lg_attn_mask: Optional[bool] = None,
+        apply_t5_attn_mask: Optional[bool] = None,
         enable_dropout: bool = True,
     ) -> List[torch.Tensor]:
         """
@@ -190,12 +190,12 @@ class Sd3TextEncodingStrategy(TextEncodingStrategy):
             # call t5xxl for non-dropped members
             if len(non_drop_t5_indices) > 0:
                 nd_t5_attn_mask = t5_attn_mask.to(t5xxl.device)
-                nd_t5_out, _ = t5xxl(
+                nd_t5_out = t5xxl(
                     t5_tokens.to(t5xxl.device),
                     nd_t5_attn_mask if apply_t5_attn_mask else None,
                     return_dict=False,
-                    output_hidden_states=True,
-                )
+                    output_hidden_states=False,
+                )[0]
 
             # fill in the dropped members
             if len(non_drop_t5_indices) == batch_size:

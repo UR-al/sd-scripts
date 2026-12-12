@@ -1,3 +1,5 @@
+from argparse import Namespace
+
 import pytest
 import torch
 from unittest.mock import MagicMock, patch
@@ -16,7 +18,9 @@ class MockNoiseScheduler:
 # Create fixtures for commonly used objects
 @pytest.fixture
 def args():
-    args = MagicMock()
+    # Optional sampler fields must use their getattr defaults, including
+    # the numeric sigmoid path when no scale_resume preset was configured.
+    args = Namespace()
     args.timestep_sampling = "uniform"
     args.weighting_scheme = "uniform"
     args.logit_mean = 0.0
@@ -26,7 +30,6 @@ def args():
     args.discrete_flow_shift = 3.1582
     args.ip_noise_gamma = None
     args.ip_noise_gamma_random_strength = False
-    # a MagicMock attribute is truthy: without these the sampler takes the antithetic / QMC / stratified draw
     args.antithetic_timestep_sampling = False
     args.stratified_timestep_sampling = False
     args.qmc_timestep_sampling = None

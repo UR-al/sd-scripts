@@ -169,7 +169,7 @@ def train(args):
                 )
             )
         strategy_base.TokenizeStrategy.set_strategy(
-            strategy_lumina.LuminaTokenizeStrategy(args.system_prompt)
+            strategy_lumina.LuminaTokenizeStrategy(args.system_prompt, args.gemma2_max_token_length, args.tokenizer_cache_dir)
         )
 
         train_dataset_group.set_current_strategies()
@@ -224,7 +224,7 @@ def train(args):
         gemma2_max_token_length = args.gemma2_max_token_length
 
     lumina_tokenize_strategy = strategy_lumina.LuminaTokenizeStrategy(
-        args.system_prompt, gemma2_max_token_length
+        args.system_prompt, gemma2_max_token_length, args.tokenizer_cache_dir
     )
     strategy_base.TokenizeStrategy.set_strategy(lumina_tokenize_strategy)
 

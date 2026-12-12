@@ -866,6 +866,7 @@ def save_flux_model_on_epoch_end_or_stepwise(
 
 
 def add_flux_train_arguments(parser: argparse.ArgumentParser):
+    flux_utils.add_clip_l_activation_argument(parser)
     parser.add_argument(
         "--clip_l",
         type=str,

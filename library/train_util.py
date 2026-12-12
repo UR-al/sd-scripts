@@ -80,7 +80,7 @@ from diffusers import (
     KDPM2AncestralDiscreteScheduler,
     AutoencoderKL,
 )
-from library import custom_train_functions, sd3_utils
+from library import custom_train_functions
 from library.original_unet import UNet2DConditionModel
 from huggingface_hub import hf_hub_download
 import numpy as np
@@ -2691,8 +2691,7 @@ class BaseDataset(torch.utils.data.Dataset):
                 input_ids2 = self.get_input_ids(info.caption, tokenizers[1])
                 batch.append((info, input_ids1, input_ids2))
             else:
-                l_tokens, g_tokens, t5_tokens = tokenize_strategy.tokenize(info.caption)
-                batch.append((info, l_tokens, g_tokens, t5_tokens))
+                batch.append((info, *tokenize_strategy.tokenize(info.caption)))
 
             if len(batch) >= batch_size:
                 batches.append(batch)
@@ -2709,16 +2708,12 @@ class BaseDataset(torch.utils.data.Dataset):
                 input_ids1 = torch.stack(input_ids1, dim=0)
                 input_ids2 = torch.stack(input_ids2, dim=0)
                 cache_batch_text_encoder_outputs(
-                    infos, tokenizers, text_encoders, self.max_token_length, cache_to_disk, self.use_zero_cond_dropout, input_ids1, input_ids2, output_dtype
+                    infos, tokenizers, text_encoders, self.max_token_length, cache_to_disk,
+                    getattr(self, "use_zero_cond_dropout", False), input_ids1, input_ids2, output_dtype
                 )
         else:
             for batch in tqdm(batches):
-                infos, l_tokens, g_tokens, t5_tokens = zip(*batch)
-
-                # stack tokens
-                # l_tokens = [tokens[0] for tokens in l_tokens]
-                # g_tokens = [tokens[0] for tokens in g_tokens]
-                # t5_tokens = [tokens[0] for tokens in t5_tokens]
+                infos, *tokens_and_masks = zip(*batch)
 
                 cache_batch_text_encoder_outputs_sd3(
                     infos,
@@ -2726,7 +2721,7 @@ class BaseDataset(torch.utils.data.Dataset):
                     text_encoders,
                     self.max_token_length,
                     cache_to_disk,
-                    (l_tokens, g_tokens, t5_tokens),
+                    tokens_and_masks,
                     output_dtype,
                 )
 
@@ -4989,17 +4984,24 @@ def cache_batch_text_encoder_outputs(
 def cache_batch_text_encoder_outputs_sd3(
     image_infos, tokenizer, text_encoders, max_token_length, cache_to_disk, input_ids, output_dtype, cache_dtype="auto"
 ):
-    # make input_ids for each text encoder
-    l_tokens, g_tokens, t5_tokens = input_ids
+    from library.strategy_sd3 import Sd3TextEncodingStrategy
 
-    clip_l, clip_g, t5xxl = text_encoders
+    # Old callers pass three tensors (or per-image rows). Current tokenizers also return three masks.
+    tokens = []
+    for rows in input_ids:
+        if isinstance(rows, torch.Tensor):
+            tokens.append(rows.reshape(len(image_infos), -1))
+        else:
+            tokens.append(torch.stack([row.reshape(-1) for row in rows]))
+    if len(tokens) == 3:
+        tokens += [torch.ones_like(ids) for ids in tokens]
+    if len(tokens) != 6:
+        raise ValueError("SD3 expects CLIP-L, CLIP-G and T5 tokens with three optional masks")
     with torch.no_grad():
-        b_lg_out, b_t5_out, b_pool = sd3_utils.get_cond_from_tokens(
-            l_tokens, g_tokens, t5_tokens, clip_l, clip_g, t5xxl, "cpu", output_dtype
+        encoded = Sd3TextEncodingStrategy().encode_tokens(
+            tokenizer, text_encoders, tokens, enable_dropout=False
         )
-        b_lg_out = b_lg_out.detach()
-        b_t5_out = b_t5_out.detach()
-        b_pool = b_pool.detach()
+        b_lg_out, b_t5_out, b_pool = (x.detach().to(device="cpu", dtype=output_dtype) for x in encoded[:3])
 
     for info, lg_out, t5_out, pool in zip(image_infos, b_lg_out, b_t5_out, b_pool):
         # debug: NaN check

@@ -167,7 +167,10 @@ class FluxNetworkTrainer(train_network.NetworkTrainer):
             model.enable_block_swap(args.blocks_to_swap, accelerator.device)
 
         if self.use_clip_l:
-            clip_l = flux_utils.load_clip_l(args.clip_l, weight_dtype, "cpu", disable_mmap=args.disable_mmap_load_safetensors)
+            clip_l = flux_utils.load_clip_l(
+                args.clip_l, weight_dtype, "cpu", disable_mmap=args.disable_mmap_load_safetensors,
+                activation=args.flux_clip_l_activation,
+            )
         else:
             clip_l = flux_utils.dummy_clip_l()  # dummy CLIP-L for Chroma / ChromaRadiance, which does not use CLIP-L
         clip_l.eval()
@@ -265,13 +268,8 @@ class FluxNetworkTrainer(train_network.NetworkTrainer):
     def get_text_encoder_outputs_caching_strategy(self, args):
         if args.cache_text_encoder_outputs:
             # if the text encoders is trained, we need tokenization, so is_partial is True
-            return strategy_flux.FluxTextEncoderOutputsCachingStrategy(
-                args.cache_text_encoder_outputs_to_disk,
-                args.text_encoder_batch_size,
-                args.skip_cache_check,
-                is_partial=self.train_clip_l or self.train_t5xxl,
-                apply_t5_attn_mask=args.apply_t5_attn_mask,
-                cache_dtype=getattr(args, "cache_text_encoder_outputs_dtype", "auto"),
+            return strategy_flux.FluxTextEncoderOutputsCachingStrategy.from_args(
+                args, is_partial=self.train_clip_l or self.train_t5xxl
             )
         else:
             return None
@@ -671,6 +669,10 @@ class FluxNetworkTrainer(train_network.NetworkTrainer):
     def update_metadata(self, metadata, args):
         metadata["ss_model_type"] = args.model_type
         metadata["ss_apply_t5_attn_mask"] = args.apply_t5_attn_mask
+        if args.model_type not in ("chroma", "chroma_radiance"):
+            metadata["ss_flux_clip_l_activation"] = getattr(
+                args, "flux_clip_l_activation", flux_utils.DEFAULT_CLIP_L_ACTIVATION
+            )
         metadata["ss_weighting_scheme"] = args.weighting_scheme
         metadata["ss_logit_mean"] = args.logit_mean
         metadata["ss_logit_std"] = args.logit_std
@@ -715,33 +717,7 @@ class FluxNetworkTrainer(train_network.NetworkTrainer):
             text_encoder.text_model.embeddings.to(dtype=weight_dtype)
         else:  # T5XXL
 
-            def prepare_fp8(text_encoder, target_dtype):
-                def forward_hook(module):
-                    def forward(hidden_states):
-                        hidden_gelu = module.act(module.wi_0(hidden_states))
-                        hidden_linear = module.wi_1(hidden_states)
-                        hidden_states = hidden_gelu * hidden_linear
-                        hidden_states = module.dropout(hidden_states)
-
-                        hidden_states = module.wo(hidden_states)
-                        return hidden_states
-
-                    return forward
-
-                for module in text_encoder.modules():
-                    if module.__class__.__name__ in ["T5LayerNorm", "Embedding"]:
-                        # print("set", module.__class__.__name__, "to", target_dtype)
-                        module.to(target_dtype)
-                    if module.__class__.__name__ in ["T5DenseGatedActDense"]:
-                        # print("set", module.__class__.__name__, "hooks")
-                        module.forward = forward_hook(module)
-
-            if flux_utils.get_t5xxl_actual_dtype(text_encoder) == torch.float8_e4m3fn and text_encoder.dtype == weight_dtype:
-                logger.info(f"T5XXL already prepared for fp8")
-            else:
-                logger.info(f"prepare T5XXL for fp8: set to {te_weight_dtype}, set embeddings to {weight_dtype}, add hooks")
-                text_encoder.to(te_weight_dtype)  # fp8
-                prepare_fp8(text_encoder, weight_dtype)
+            flux_utils.prepare_t5xxl_fp8(text_encoder, te_weight_dtype, weight_dtype)
 
     def on_validation_step_end(self, args, accelerator, network, text_encoders, unet, batch, weight_dtype):
         if self.is_swapping_blocks:

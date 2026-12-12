@@ -401,6 +401,7 @@ if __name__ == "__main__":
     parser.add_argument("--ckpt_path", type=str, required=True)
     parser.add_argument("--model_type", type=str, choices=["flux", "chroma", "chroma_radiance"], default="flux", help="Model type to use")
     parser.add_argument("--clip_l", type=str, required=False)
+    flux_utils.add_clip_l_activation_argument(parser)
     parser.add_argument("--t5xxl", type=str, required=False)
     parser.add_argument("--ae", type=str, required=False)
     parser.add_argument("--apply_t5_attn_mask", action="store_true")
@@ -456,7 +457,9 @@ if __name__ == "__main__":
     # load clip_l (skip for chroma model)
     if args.model_type == "flux":
         logger.info(f"Loading clip_l from {args.clip_l}...")
-        clip_l = flux_utils.load_clip_l(args.clip_l, clip_l_dtype, loading_device, disable_mmap=True)
+        clip_l = flux_utils.load_clip_l(
+            args.clip_l, clip_l_dtype, loading_device, disable_mmap=True, activation=args.flux_clip_l_activation
+        )
         clip_l.eval()
     else:
         clip_l = None

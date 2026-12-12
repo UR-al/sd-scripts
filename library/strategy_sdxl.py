@@ -351,7 +351,11 @@ class SdxlTextEncoderOutputsCachingStrategy(TextEncoderOutputsCachingStrategy):
         try:
             npz = load_npz(npz_path)
             required_keys = {"hidden_state1", "hidden_state2", "pool2"}
-            if self.use_attention_mask:
+            # Weighted captions have no masks. Keep existing unweighted caches readable,
+            # and never accept an unlabelled cache for a weighted request.
+            if bool(npz.get("is_weighted", False)) != self.is_weighted:
+                return False
+            if self.use_attention_mask and not self.is_weighted:
                 required_keys.update({"attention_mask1", "attention_mask2"})
             if not required_keys.issubset(npz.keys()):
                 return False
@@ -434,6 +438,8 @@ class SdxlTextEncoderOutputsCachingStrategy(TextEncoderOutputsCachingStrategy):
 
             if self.cache_to_disk:
                 save_kwargs = {key: batched[key][i] for key in base_keys}
+                if self.is_weighted:
+                    save_kwargs["is_weighted"] = np.array(True)
                 for k, (group, vb) in enumerate(variant_batched, start=1):
                     idxs = [idx for idx, _ in group]
                     if i not in idxs:

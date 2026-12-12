@@ -74,7 +74,8 @@ class FluxTextEncodingStrategy(TextEncodingStrategy):
         if t5xxl is not None and t5_tokens is not None:
             # t5_out is [b, max length, 4096]
             attention_mask = None if not apply_t5_attn_mask else t5_attn_mask.to(t5xxl.device)
-            t5_out, _ = t5xxl(t5_tokens.to(t5xxl.device), attention_mask, return_dict=False, output_hidden_states=True)
+            # Only the final embedding is consumed. Avoid retaining a tuple of every T5 layer.
+            t5_out = t5xxl(t5_tokens.to(t5xxl.device), attention_mask, return_dict=False, output_hidden_states=False)[0]
             # if zero_pad_t5_output:
             #     t5_out = t5_out * t5_attn_mask.to(t5_out.device).unsqueeze(-1)
             txt_ids = torch.zeros(t5_out.shape[0], t5_out.shape[1], 3, device=t5_out.device)
@@ -97,14 +98,28 @@ class FluxTextEncoderOutputsCachingStrategy(TextEncoderOutputsCachingStrategy):
         is_partial: bool = False,
         apply_t5_attn_mask: bool = False,
         cache_dtype: str = "auto",
+        clip_l_activation: str = flux_utils.DEFAULT_CLIP_L_ACTIVATION,
     ) -> None:
         super().__init__(cache_to_disk, batch_size, skip_disk_cache_validity_check, is_partial, cache_dtype=cache_dtype)
         self.apply_t5_attn_mask = apply_t5_attn_mask
-
+        if clip_l_activation not in flux_utils.CLIP_L_ACTIVATIONS:
+            raise ValueError(f"Unknown FLUX CLIP-L activation: {clip_l_activation!r}")
+        self.clip_l_activation = clip_l_activation
         self.warn_fp8_weights = False
 
+    @classmethod
+    def from_args(cls, args, *, is_partial=False):
+        return cls(
+            args.cache_text_encoder_outputs_to_disk, args.text_encoder_batch_size, args.skip_cache_check,
+            is_partial=is_partial, apply_t5_attn_mask=args.apply_t5_attn_mask,
+            cache_dtype=getattr(args, "cache_text_encoder_outputs_dtype", "auto"),
+            clip_l_activation=getattr(args, "flux_clip_l_activation", flux_utils.DEFAULT_CLIP_L_ACTIVATION),
+        )
+
     def get_outputs_npz_path(self, image_abs_path: str) -> str:
-        return os.path.splitext(image_abs_path)[0] + FluxTextEncoderOutputsCachingStrategy.FLUX_TEXT_ENCODER_OUTPUTS_NPZ_SUFFIX
+        # Distinct files keep legacy caches usable, including with --skip_cache_check.
+        suffix = self.FLUX_TEXT_ENCODER_OUTPUTS_NPZ_SUFFIX if self.clip_l_activation == "gelu" else "_flux_te_quick_gelu.npz"
+        return os.path.splitext(image_abs_path)[0] + suffix
 
     def is_disk_cached_outputs_expected(self, npz_path: str, num_caption_variants: int = 0, caption_aug_hash: Optional[str] = None):
         if not self.cache_to_disk:
