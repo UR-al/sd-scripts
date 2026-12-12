@@ -6995,6 +6995,31 @@ def resume_from_local_or_hf_if_specified(accelerator, args):
     accelerator.load_state(dirname)
 
 
+def parse_key_value_arg(arg: str):
+    """Read optimizer and scheduler kwargs. Values such as cuda:0 and embedded '=' are valid strings."""
+    if not isinstance(arg, str):
+        raise ValueError("Expected a key=value argument")
+    key, sep, raw = arg.partition("=")
+    key, raw = key.strip(), raw.strip()
+    if not sep or not key:
+        raise ValueError(f"Expected a key=value argument, got {arg!r}")
+    if raw.lower() in ("true", "false"):
+        return key, raw.lower() == "true"
+    try:
+        return key, ast.literal_eval(raw)
+    except (ValueError, SyntaxError):
+        return key, raw
+
+
+def _base_optimizer_class(optimizer_kwargs):
+    path = optimizer_kwargs.get("base_optimizer_type")
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError("A wrapper requires base_optimizer_type, e.g. base_optimizer_type=torch.optim.AdamW")
+    path = path.strip()
+    module, _, name = path.rpartition(".")
+    return getattr(importlib.import_module(module or "torch.optim"), name)
+
+
 def get_optimizer(args, trainable_params, optimizer_kwargs: Optional[Dict] = None) -> tuple[str, str, object]:
     # "Optimizer to use: AdamW, AdamW8bit, Lion, SGDNesterov, SGDNesterov8bit, PagedAdamW, PagedAdamW8bit, PagedAdamW32bit, Lion8bit, PagedLion8bit, AdEMAMix8bit, PagedAdEMAMix8bit, DAdaptation(DAdaptAdamPreprint), DAdaptAdaGrad, DAdaptAdam, DAdaptAdan, DAdaptAdanIP, DAdaptLion, DAdaptSGD, Adafactor"
 
@@ -7023,6 +7048,12 @@ def get_optimizer(args, trainable_params, optimizer_kwargs: Optional[Dict] = Non
         optimizer_type = "AdamW"
     optimizer_type = optimizer_type.lower()
 
+    if optimizer_type.endswith("schedulefreeplus") and any(
+        getattr(args, name, False) for name in ("fused_optimizer_groups", "blockwise_fused_optimizers", "deepspeed")
+    ):
+        raise ValueError("AdamWScheduleFreePlus requires a loss per optimizer update. Disable fused optimizer groups, "
+                         "blockwise fused optimizers and DeepSpeed.")
+
     if args.fused_backward_pass:
         assert (
             optimizer_type == "Adafactor".lower()
@@ -7034,24 +7065,22 @@ def get_optimizer(args, trainable_params, optimizer_kwargs: Optional[Dict] = Non
     # 引数を分解する
     if not optimizer_kwargs and args.optimizer_args is not None and len(args.optimizer_args) > 0:
         for arg in args.optimizer_args:
-            key, value = arg.split("=")
-            try:
-                value = ast.literal_eval(value)
-            except ValueError:
-                value = value
-
-            # value = value.split(",")
-            # for i in range(len(value)):
-            #     if value[i].lower() == "true" or value[i].lower() == "false":
-            #         value[i] = value[i].lower() == "true"
-            #     else:
-            #         value[i] = ast.float(value[i])
-            # if len(value) == 1:
-            #     value = value[0]
-            # else:
-            #     value = tuple(value)
-
+            key, value = parse_key_value_arg(arg)
             optimizer_kwargs[key] = value
+    # TOML and the GUI pass names, while some custom optimizers use the
+    # result directly in Tensor.to() or torch.zeros(dtype=...).
+    if optimizer_type.startswith("loraeasycustomoptimizer."):
+        for key in ("ortho_dtype", "warp_dtype", "spectral_clip_dtype"):
+            value = optimizer_kwargs.get(key)
+            if isinstance(value, str):
+                name = value.strip().lower().removeprefix("torch.")
+                dtype = {"float16": torch.float16, "fp16": torch.float16, "half": torch.float16,
+                         "float32": torch.float32, "fp32": torch.float32, "float": torch.float32,
+                         "bfloat16": torch.bfloat16, "bf16": torch.bfloat16,
+                         "float64": torch.float64, "fp64": torch.float64, "double": torch.float64}.get(name)
+                if dtype is None or (key == "warp_dtype" and dtype == torch.float64):
+                    raise ValueError(f"Invalid {key}: {value!r}")
+                optimizer_kwargs[key] = dtype
     # logger.info(f"optkwargs {optimizer}_{kwargs}")
 
     lr = args.learning_rate
@@ -7310,18 +7339,20 @@ def get_optimizer(args, trainable_params, optimizer_kwargs: Optional[Dict] = Non
             optimizer_module = importlib.import_module(".".join(values[:-1]))
             case_sensitive_optimizer_type = values[-1]
 
-        # Need to handle base optimizer
+        optimizer_class = getattr(optimizer_module, case_sensitive_optimizer_type)
         if is_wrapper_optimizer(args):
-            case_sensitive_full_base_optimizer_name = optimizer_kwargs.get("base_optimizer_type", None)
-            base_optimizer_values = case_sensitive_full_base_optimizer_name.split(".")
-            base_optimizer_module = importlib.import_module(".".join(base_optimizer_values[:-1]))
-            case_sensitive_base_optimizer_type = base_optimizer_values[-1]
-            base_optimizer_class = getattr(base_optimizer_module, case_sensitive_base_optimizer_type)
-
-            optimizer_class = getattr(optimizer_module, case_sensitive_optimizer_type)
-            optimizer = optimizer_class(trainable_params, base_optimizer_class, lr=lr, **optimizer_kwargs)
+            base = _base_optimizer_class(optimizer_kwargs)
+            options = {k: v for k, v in optimizer_kwargs.items() if k != "base_optimizer_type"}
+            if optimizer_type.endswith("snoo_asgd"):
+                # SNOO takes a constructed optimizer. Its lr controls averaging, independently of the base lr.
+                average_lr = options.pop("average_lr", 1.0)
+                fields = inspect.signature(optimizer_class.__init__).parameters
+                wrapper_args = {key: options.pop(key) for key in list(options) if key in fields}
+                inner = base(trainable_params, lr=lr, **options)
+                optimizer = optimizer_class(inner, lr=average_lr, **wrapper_args)
+            else:
+                optimizer = optimizer_class(trainable_params, base, lr=lr, **options)
         else:
-            optimizer_class = getattr(optimizer_module, case_sensitive_optimizer_type)
             optimizer = optimizer_class(trainable_params, lr=lr, **optimizer_kwargs)
 
     # for logging
@@ -7445,9 +7476,7 @@ def optimizer_init_parameters(args: argparse.Namespace, optimizer_kwargs: Dict) 
     optimizer its base_optimizer_type, to which the wrappers pass the keyword arguments on."""
     optimizer_class = resolve_optimizer_class(args)
     if args.optimizer_type and is_wrapper_optimizer(args):
-        base_optimizer_values = optimizer_kwargs.get("base_optimizer_type", None).split(".")
-        base_optimizer_module = importlib.import_module(".".join(base_optimizer_values[:-1]))
-        optimizer_class = getattr(base_optimizer_module, base_optimizer_values[-1])
+        optimizer_class = _base_optimizer_class(optimizer_kwargs)
     return inspect.signature(optimizer_class.__init__).parameters
 
 
@@ -7576,7 +7605,7 @@ def get_scheduler_fix(args, optimizer: Optimizer, num_processes: int):
     Unified API to get any scheduler from its name.
     """
     # if schedulefree optimizer, return dummy scheduler
-    if args.optimizer_type.lower().split(".")[0] not in {"LoraEasyCustomOptimizer".lower(), "prodigyplus".lower()} and is_schedulefree_optimizer(args):
+    if is_schedulefree_optimizer(args) and args.optimizer_type.lower().split(".")[0] not in {"loraeasycustomoptimizer", "prodigyplus"}:
         return get_dummy_scheduler(optimizer)
     
     # Need to apply scheduler to base_optimizer
@@ -7628,11 +7657,7 @@ def get_scheduler_fix(args, optimizer: Optimizer, num_processes: int):
     requested_cycles = max(1, int(num_cycles or 1))
     if args.lr_scheduler_args is not None and len(args.lr_scheduler_args) > 0:
         for arg in args.lr_scheduler_args:
-            key, value = arg.split("=")
-            try:
-                value = ast.literal_eval(value)
-            except (ValueError, SyntaxError):
-                pass  # keep as plain string
+            key, value = parse_key_value_arg(arg)
 
             # The GUI backend only estimates the step count, so for the custom restart schedulers it sends these two
             # as fractions of the run (floats in [0, 1]); turn them into steps with the real count here. Integers stay
@@ -9918,12 +9943,7 @@ def prepare_optimizer(args, network, accelerator):
     optimizer_kwargs = {}
     if args.optimizer_args is not None and len(args.optimizer_args) > 0:
         for arg in args.optimizer_args:
-            key, value = arg.split("=")
-            try:
-                value = ast.literal_eval(value)
-            except ValueError:
-                value = value
-
+            key, value = parse_key_value_arg(arg)
             optimizer_kwargs[key] = value
 
     try:
