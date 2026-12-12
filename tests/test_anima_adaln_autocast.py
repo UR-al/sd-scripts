@@ -132,3 +132,21 @@ def test_modulation_runs_in_float32_for_fp16_and_in_bf16_for_bf16():
 
     assert seen[torch.float16] == torch.float32
     assert seen[torch.bfloat16] == torch.bfloat16
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_stream_fp32_block_modulation_stays_float32_under_autocast(dtype):
+    """--anima_stream_fp32: the modulation Linears (and a LoRA on them) run in fp32 under the trainer's fp16 / bf16
+    autocast, as before the bf16 port: their weights and input are fp32, so autocast is turned off around them."""
+    block = Block(DIM, DIM, num_heads=2)  # float32, as enable_stream_fp32 leaves the modulation Linears
+    block.self_attn.stream_fp32 = block.cross_attn.stream_fp32 = True
+    assert _wrap_modulation_linears(block, torch.device("cpu")) == 3
+    seen = []
+    block.adaln_modulation_mlp.register_forward_hook(lambda m, i, o: seen.append(o.dtype))
+
+    x, emb, context = _block_inputs(torch.float32, torch.device("cpu"))
+    attn_params = attention.AttentionParams.create_attention_params("torch", False)
+    with torch.autocast("cpu", dtype=dtype):
+        out = block(x, emb, context, attn_params, False)  # use_fp32 is False: the stream is fp32, not fp16
+    assert seen == [torch.float32]
+    assert torch.isfinite(out).all()

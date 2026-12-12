@@ -930,14 +930,20 @@ class PatchEmbed(nn.Module):
 
 
 # Final Layer
-def _adaln_autocast(device_type: str, use_fp32: bool):
-    """Context for the AdaLN modulation layers: float32 autocast when ``use_fp32`` (fp16), otherwise no change.
+def _adaln_autocast(device_type: str, use_fp32: bool, stream_fp32: bool = False):
+    """Context for the AdaLN modulation layers: float32 autocast when ``use_fp32`` (fp16), autocast off with
+    ``--anima_stream_fp32``, otherwise no change.
 
-    ``torch.autocast(..., enabled=False)`` must not be used for the latter: it turns off the autocast of the caller, and
-    the layers then run with the dtypes as they are. A LoRA on the modulation layers (float32 weights, bf16 input) fails.
+    Without the stream, ``torch.autocast(..., enabled=False)`` must not be used for the last case: it turns off the
+    autocast of the caller, and the layers then run with the dtypes as they are. A LoRA on the modulation layers
+    (float32 weights, bf16 input) fails. With the stream the modulation weights and their input are float32
+    (Anima.enable_stream_fp32), so turning autocast off keeps them, and a LoRA on them, in float32 under the trainer's
+    fp16 / bf16 autocast, as before the bf16 port (12-12).
     """
     if use_fp32:
         return torch.autocast(device_type=device_type, dtype=torch.float32)
+    if stream_fp32:
+        return torch.autocast(device_type=device_type, enabled=False)
     return contextlib.nullcontext()
 
 
@@ -1119,7 +1125,7 @@ class Block(nn.Module):
 
         Called by _forward, or by the trainer's block loop before a checkpointed Block (ADALN_HOIST) so the Linears
         run outside the checkpoint; the chunk into shift / scale / gate stays in _forward."""
-        with _adaln_autocast(emb_B_T_D.device.type, use_fp32):
+        with _adaln_autocast(emb_B_T_D.device.type, use_fp32, self.self_attn.stream_fp32):
             if self.use_adaln_lora:
                 mods_self_attn = self.adaln_modulation_self_attn(emb_B_T_D) + adaln_lora_B_T_3D
                 mods_cross_attn = self.adaln_modulation_cross_attn(emb_B_T_D) + adaln_lora_B_T_3D
