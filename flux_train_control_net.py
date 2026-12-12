@@ -368,12 +368,12 @@ def train(args):
                 param_group[param_group_key].append(p)
 
         block_types_and_indices = []
-        for param_group_key, param_group in param_group.items():
+        for param_group_key, params in param_group.items():
             block_types_and_indices.append(param_group_key)
-            grouped_params.append({"params": param_group, "lr": args.learning_rate})
+            grouped_params.append({"params": params, "lr": args.learning_rate})
 
             num_params = 0
-            for p in param_group:
+            for p in params:
                 num_params += p.numel()
             accelerator.print(f"block {param_group_key}: {num_params} parameters")
 
@@ -483,6 +483,7 @@ def train(args):
     # resumeする
     train_util.resume_from_local_or_hf_if_specified(accelerator, args)
 
+    block_step = None
     if args.fused_backward_pass:
         # use fused optimizer for backward pass: other optimizers will be supported in the future
         import library.adafactor_fused
@@ -505,38 +506,8 @@ def train(args):
                     parameter.register_post_accumulate_grad_hook(create_grad_hook(param_name, param_group))
 
     elif args.blockwise_fused_optimizers:
-        # prepare for additional optimizers and lr schedulers
-        for i in range(1, len(optimizers)):
-            optimizers[i] = accelerator.prepare(optimizers[i])
-            lr_schedulers[i] = accelerator.prepare(lr_schedulers[i])
-
-        # counters are used to determine when to step the optimizer
-        global optimizer_hooked_count
-        global num_parameters_per_group
-        global parameter_optimizer_map
-
-        optimizer_hooked_count = {}
-        num_parameters_per_group = [0] * len(optimizers)
-        parameter_optimizer_map = {}
-
-        for opt_idx, optimizer in enumerate(optimizers):
-            for param_group in optimizer.param_groups:
-                for parameter in param_group["params"]:
-                    if parameter.requires_grad:
-
-                        def grad_hook(parameter: torch.Tensor):
-                            if accelerator.sync_gradients and args.max_grad_norm != 0.0:
-                                accelerator.clip_grad_norm_(parameter, args.max_grad_norm)
-
-                            i = parameter_optimizer_map[parameter]
-                            optimizer_hooked_count[i] += 1
-                            if optimizer_hooked_count[i] == num_parameters_per_group[i]:
-                                optimizers[i].step()
-                                optimizers[i].zero_grad(set_to_none=True)
-
-                        parameter.register_post_accumulate_grad_hook(grad_hook)
-                        parameter_optimizer_map[parameter] = opt_idx
-                        num_parameters_per_group[opt_idx] += 1
+        from library.blockwise_step import BlockwiseStep
+        block_step = BlockwiseStep(accelerator, optimizer, lr_scheduler, optimizers, lr_schedulers, args.max_grad_norm)
 
     # epoch数を計算する
     num_update_steps_per_epoch = math.ceil(len(train_dataloader) / args.gradient_accumulation_steps)
@@ -602,9 +573,6 @@ def train(args):
 
         for step, batch in enumerate(train_dataloader):
             current_step.value = global_step
-
-            if args.blockwise_fused_optimizers:
-                optimizer_hooked_count = {i: 0 for i in range(len(optimizers))}  # reset counter for each step
 
             with accelerator.accumulate(*training_models):
                 if "latents" in batch and batch["latents"] is not None:
@@ -721,15 +689,13 @@ def train(args):
                             params_to_clip.extend(m.parameters())
                         accelerator.clip_grad_norm_(params_to_clip, args.max_grad_norm)
 
-                    optimizer.step()
+                    train_util.step_optimizer(optimizer, accelerator, loss)
                     lr_scheduler.step()
                     optimizer.zero_grad(set_to_none=True)
+                elif block_step is not None:
+                    block_step.finish()
                 else:
-                    # optimizer.step() and optimizer.zero_grad() are called in the optimizer hook
-                    lr_scheduler.step()
-                    if args.blockwise_fused_optimizers:
-                        for i in range(1, len(optimizers)):
-                            lr_schedulers[i].step()
+                    lr_scheduler.step()  # fused Adafactor steps during backward
 
             # Checks if the accelerator has performed an optimization step behind the scenes
             if accelerator.sync_gradients:
@@ -809,6 +775,8 @@ def train(args):
     # if is_main_process:
     controlnet = accelerator.unwrap_model(controlnet)
 
+    if block_step is not None:
+        block_step.close()
     accelerator.end_training()
     optimizer_eval_fn()
 

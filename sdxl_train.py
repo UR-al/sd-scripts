@@ -768,7 +768,9 @@ def train(args):
 
     # resumeする
     train_util.resume_from_local_or_hf_if_specified(accelerator, args)
+    output_mode = train_util.OptimizerOutputMode(optimizer, args)
 
+    block_step = None
     if args.fused_backward_pass:
         # use fused optimizer for backward pass: other optimizers will be supported in the future
         import library.adafactor_fused
@@ -787,38 +789,8 @@ def train(args):
                     parameter.register_post_accumulate_grad_hook(__grad_hook)
 
     elif args.fused_optimizer_groups:
-        # prepare for additional optimizers and lr schedulers
-        for i in range(1, len(optimizers)):
-            optimizers[i] = accelerator.prepare(optimizers[i])
-            lr_schedulers[i] = accelerator.prepare(lr_schedulers[i])
-
-        # counters are used to determine when to step the optimizer
-        global optimizer_hooked_count
-        global num_parameters_per_group
-        global parameter_optimizer_map
-
-        optimizer_hooked_count = {}
-        num_parameters_per_group = [0] * len(optimizers)
-        parameter_optimizer_map = {}
-
-        for opt_idx, optimizer in enumerate(optimizers):
-            for param_group in optimizer.param_groups:
-                for parameter in param_group["params"]:
-                    if parameter.requires_grad:
-
-                        def optimizer_hook(parameter: torch.Tensor):
-                            if accelerator.sync_gradients and args.max_grad_norm != 0.0:
-                                accelerator.clip_grad_norm_(parameter, args.max_grad_norm)
-
-                            i = parameter_optimizer_map[parameter]
-                            optimizer_hooked_count[i] += 1
-                            if optimizer_hooked_count[i] == num_parameters_per_group[i]:
-                                optimizers[i].step()
-                                optimizers[i].zero_grad(set_to_none=True)
-
-                        parameter.register_post_accumulate_grad_hook(optimizer_hook)
-                        parameter_optimizer_map[parameter] = opt_idx
-                        num_parameters_per_group[opt_idx] += 1
+        from library.blockwise_step import BlockwiseStep
+        block_step = BlockwiseStep(accelerator, optimizer, lr_scheduler, optimizers, lr_schedulers, args.max_grad_norm)
 
     # epoch数を計算する
     num_update_steps_per_epoch = math.ceil(len(train_dataloader) / args.gradient_accumulation_steps)
@@ -872,6 +844,7 @@ def train(args):
         )
 
     # For --sample_at_first
+    output_mode.for_output(0)
     sdxl_train_util.sample_images(
         accelerator, args, 0, global_step, accelerator.device, vae, tokenizers, [text_encoder1, text_encoder2], unet
     )
@@ -1063,11 +1036,9 @@ def train(args):
             m.train()
 
         for step, batch in enumerate(train_dataloader):
+            output_mode.train()
             current_step.value = global_step
             accumulation_counter += 1
-
-            if args.fused_optimizer_groups:
-                optimizer_hooked_count = {i: 0 for i in range(len(optimizers))}  # reset counter for each step
 
             with accelerator.accumulate(*training_models):
                 if "latents" in batch and batch["latents"] is not None:
@@ -1263,6 +1234,7 @@ def train(args):
                 if loss.ndim != 0:
                     loss = loss.mean()
 
+                optimizer_loss = loss.detach()
                 accelerator.backward(loss)
 
                 if args.use_ramtorch:
@@ -1301,15 +1273,13 @@ def train(args):
                                 edm2_params = list(accelerator.unwrap_model(edm2_model).parameters())
                                 torch.nn.utils.clip_grad_norm_(edm2_params, edm2_grad_norm)
 
-                    optimizer.step()
+                    train_util.step_optimizer(optimizer, accelerator, optimizer_loss)
                     lr_scheduler.step()
                     optimizer.zero_grad(set_to_none=True)
+                elif block_step is not None:
+                    block_step.finish()
                 else:
-                    # optimizer.step() and optimizer.zero_grad() are called in the optimizer hook
-                    lr_scheduler.step()
-                    if args.fused_optimizer_groups:
-                        for i in range(1, len(optimizers)):
-                            lr_schedulers[i].step()
+                    lr_scheduler.step()  # fused Adafactor steps during backward
 
                 if args.edm2_loss_weighting:
                     edm2_optimizer.step()
@@ -1321,6 +1291,7 @@ def train(args):
                 rate_tracker.tick()
                 progress_bar.update(1)
                 global_step += 1
+                output_mode.for_output(global_step)
 
                 sdxl_train_util.sample_images(
                     accelerator,
@@ -1431,6 +1402,7 @@ def train(args):
             accelerator.log(logs, step=epoch + 1)
 
         accelerator.wait_for_everyone()
+        output_mode.for_output(global_step, epoch=epoch + 1)
 
         if args.save_every_n_epochs is not None:
             if accelerator.is_main_process:
@@ -1480,12 +1452,17 @@ def train(args):
             unet,
         )
 
+    output_mode.for_output(global_step, final=True)
     is_main_process = accelerator.is_main_process
     # if is_main_process:
     unet = accelerator.unwrap_model(unet)
     text_encoder1 = accelerator.unwrap_model(text_encoder1)
     text_encoder2 = accelerator.unwrap_model(text_encoder2)
+    if is_main_process and args.edm2_loss_weighting:
+        edm2_model = accelerator.unwrap_model(edm2_model)
 
+    if block_step is not None:
+        block_step.close()
     accelerator.end_training()
 
     if args.save_state or args.save_state_on_train_end:
@@ -1515,8 +1492,8 @@ def train(args):
         if args.edm2_loss_weighting:
             loss_weights_ckpt_name = train_util.get_last_ckpt_name(args, "." + args.save_model_as, "_edm2_loss_weights")
             loss_weights_file = os.path.join(args.output_dir, loss_weights_ckpt_name)
-            accelerator.print(f"saving edm2 loss weights: {loss_weights_file}")
-            accelerator.unwrap_model(edm2_model).save_weights(loss_weights_file, edm2_model.dtype, None)
+            logger.info(f"saving edm2 loss weights: {loss_weights_file}")
+            edm2_model.save_weights(loss_weights_file, edm2_model.dtype, None)
 
 
 def setup_parser() -> argparse.ArgumentParser:
