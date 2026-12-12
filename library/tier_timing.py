@@ -188,6 +188,12 @@ class TierTimer:
         order = [name for _, name in TIERS] + [UNKNOWN]
         return [t for t in order if t in stats] + sorted(t for t in stats if t not in order)
 
+    def publish(self, controller, stats, *, model: str, scope: str, step: int) -> None:
+        """Reuse the harvested measurements. Never wait for an unfinished CUDA event for the monitor."""
+        if stats and controller.enabled:
+            controller.log_event("tier_timing", step=step, model=model, scope=scope, tiers=stats,
+                                 pending=self.pending, dropped=self.dropped)
+
     def scalars(self, stats: Dict[str, Dict[str, float]], prefix: str = "tier_time") -> Dict[str, float]:
         """Tracker scalars: <prefix>/<tier>/count|mean_ms|median_ms (|text_tokens with MOSS) and <prefix>/pending."""
         out: Dict[str, float] = {}

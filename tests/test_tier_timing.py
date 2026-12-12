@@ -176,6 +176,34 @@ class _Accel:
         return m
 
 
+@pytest.mark.parametrize("model", ["anima", "moss"])
+def test_run_control_can_read_tier_reports_without_a_tracker(tmp_path, model):
+    import json
+    from library.run_control import RunController
+    if model == "anima":
+        from anima_train_network import AnimaNetworkTrainer as Trainer
+    else:
+        from moss_train_network import MossNetworkTrainer as Trainer
+    trainer = Trainer()
+    trainer.run_controller = RunController(str(tmp_path))
+    trainer.run_controller.start({"test": True})
+    trainer.run_controller.on_epoch_start(epoch=3)
+    trainer._tier_timer = tier_timing.TierTimer("cpu")
+    args = argparse.Namespace(**{f"{model}_tier_timing_every": 2})
+    for step in (1, 2):
+        trainer._tier_timer.start(4096)
+        trainer._tier_timer.stop(text_tokens=16 if model == "moss" else None)
+        trainer.on_optimizer_step_end(args, _Accel(), step, False)
+    trainer.on_epoch_end(args, _Accel(), 2, 2)
+    events = [json.loads(x) for x in (tmp_path / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+    reports = [x for x in events if x["event"] == "tier_timing"]
+    assert [x["scope"] for x in reports] == ["window", "epoch"]
+    for report in reports:
+        assert report["model"] == model and report["step"] == 2 and report["epoch"] == 3
+        assert report["tiers"]["1024"]["count"] == 2 and report["pending"] == report["dropped"] == 0
+        assert report["tiers"]["1024"].get("text_tokens") == (16 if model == "moss" else None)
+
+
 def test_anima_trainer_times_micro_steps_and_reports(caplog):
     """AnimaNetworkTrainer with --anima_tier_timing: each micro-step is one span of its tier, the report every
     --anima_tier_timing_every optimizer steps goes to the tracker (only when tracking), the epoch end logs one line; off,

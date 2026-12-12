@@ -1649,6 +1649,7 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
         if timer is None or global_step % max(1, int(getattr(args, "anima_tier_timing_every", 50) or 50)):
             return
         stats = timer.report()  # the finished spans of the window (CUDA: event pairs already completed, no sync)
+        timer.publish(self.run_controller, stats, model="anima", scope="window", step=global_step)
         if is_tracking:
             accelerator.log(timer.scalars(stats), step=global_step)
         else:
@@ -1660,7 +1661,9 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
             held = ckpt_merged_bytes(accelerator.unwrap_model(self._ckpt_merged_unet)) if self._ckpt_merged_unet else 0
             logger.info(f"--anima_ckpt_nograd_merged: {held / 2**30:.2f} GiB of cached merged LoKr weights")
         if self._tier_timer is not None:
-            logger.info(self._tier_timer.format_line(self._tier_timer.epoch_report(), what=f"epoch {epoch + 1}"))
+            stats = self._tier_timer.epoch_report()
+            self._tier_timer.publish(self.run_controller, stats, model="anima", scope="epoch", step=global_step)
+            logger.info(self._tier_timer.format_line(stats, what=f"epoch {epoch + 1}"))
 
     def sample_images(self, accelerator, args, epoch, global_step, device, vae, tokenizer, text_encoder, unet):
         text_encoders = text_encoder if isinstance(text_encoder, list) else [text_encoder]  # compatibility

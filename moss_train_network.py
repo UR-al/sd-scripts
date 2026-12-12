@@ -348,6 +348,7 @@ class MossNetworkTrainer(train_network.NetworkTrainer):
         if timer is None or global_step % max(1, int(getattr(args, "moss_tier_timing_every", 50) or 50)):
             return
         stats = timer.report()  # the finished spans of the window (CUDA: event pairs already completed, no sync)
+        timer.publish(self.run_controller, stats, model="moss", scope="window", step=global_step)
         if is_tracking:
             accelerator.log(timer.scalars(stats), step=global_step)
         else:
@@ -362,7 +363,9 @@ class MossNetworkTrainer(train_network.NetworkTrainer):
         if ckpt_node_enabled():
             self._watch_ckpt_vram(report=True)
         if self._tier_timer is not None:
-            logger.info(self._tier_timer.format_line(self._tier_timer.epoch_report(), what=f"epoch {epoch + 1}"))
+            stats = self._tier_timer.epoch_report()
+            self._tier_timer.publish(self.run_controller, stats, model="moss", scope="epoch", step=global_step)
+            logger.info(self._tier_timer.format_line(stats, what=f"epoch {epoch + 1}"))
 
     # ---- samples / metadata -----------------------------------------------------------------------------------
     def _lycoris_fix_sampler_timestep_scale(self):
