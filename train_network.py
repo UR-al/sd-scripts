@@ -199,6 +199,7 @@ class NetworkTrainer:
         self._lycoris_fix_defer_clear = False  # True between a training forward and its accelerator.backward
         self._lycoris_fix_tsm_checked = False
         self._lycoris_fix_sampling_logged = False
+        self._routed_lokr_cfg = None  # RoutedLokrConfig when algo=routed-lokr
         self._tsm_offload = None  # TSM-LoKr core-expert offload manager (library/tsm_offload.py), algo=tsm-lokr only
         self._tsm_grouped_supported = False  # trainers that implement tsm_grouped_accumulation set this
 
@@ -1403,6 +1404,8 @@ class NetworkTrainer:
             return
         if getattr(self, "_lycoris_fix_on", False):
             self._lycoris_fix_clear_timestep()
+            if self._lycoris_fix_algo == "routed-lokr":
+                self._lycoris_fixes.clear_route_experts(self.network)
         if not self.tlora_enabled:
             return
         if self.tlora_use_network_method:
@@ -1516,6 +1519,12 @@ class NetworkTrainer:
                 reapplied += 1
         if reapplied:
             logger.info(f"TSM: re-applied the stage on {reapplied} modules after requires_grad_(True)")
+        refrozen = self._lycoris_fixes.refreeze_routed_parent(network)  # routed_parent: shared / m_S stay frozen
+        if refrozen:
+            logger.info(f"routed-lokr append: re-froze {refrozen} parent tensors after requires_grad_(True)")
+        refrozen_rt = self._lycoris_fixes.refreeze_routed_runtime_shared(network)
+        if refrozen_rt:
+            logger.info(f"routed-lokr: re-froze {refrozen_rt} runtime-frozen shared tensors after requires_grad_(True)")
 
     def _lycoris_fix_set_timestep(self, timesteps) -> None:
         self._lycoris_fixes.set_timestep(self.network, timesteps)
@@ -1524,9 +1533,17 @@ class NetworkTrainer:
         self._lycoris_fixes.clear_timestep(self.network)
 
     def _lycoris_fix_after_backward(self, network) -> None:
-        """Clear the T-LoRA mask / TSM timestep only now: the checkpointed forward has been recomputed in backward."""
+        """Clear the T-LoRA mask / TSM timestep / routed-lokr expert ids only now: the checkpointed forward has been
+        recomputed in backward."""
         self._lycoris_fix_defer_clear = False
         self.clear_tlora_mask_if_needed()
+        if self._lycoris_fix_algo == "routed-lokr":
+            self._lycoris_fixes.clear_route_experts(network)
+            if not getattr(self, "_routed_parent_checked", False):
+                # routed_parent: frozen parent tensors unchanged and gradient-free after the first backward
+                # (after --resume / --network_weights too, before any optimizer step)
+                self._routed_parent_checked = True
+                self._lycoris_fixes.check_routed_parent_after_backward(network, logger)
         if self._lycoris_fix_tsm_checked:
             return
         self._lycoris_fix_tsm_checked = True
@@ -1630,6 +1647,12 @@ class NetworkTrainer:
         """
         Process a batch for the network
         """
+        if getattr(self, "_lycoris_fix_on", False) and getattr(self, "_lycoris_fix_algo", "") == "routed-lokr":
+            if "route_expert_ids" in batch and batch["route_expert_ids"] is not None:
+                self._lycoris_fixes.set_route_experts(
+                    accelerator.unwrap_model(network), batch["route_expert_ids"],
+                    expert_only=bool(batch.get("routed_expert_only", False)),  # routed_expert_ratio boost window
+                )
         with torch.no_grad():
             if "latents" in batch and batch["latents"] is not None:
                 latents = typing.cast(torch.FloatTensor, batch["latents"].to(device=accelerator.device))
@@ -2443,6 +2466,7 @@ class NetworkTrainer:
         use_dreambooth_method = args.in_json is None
         use_user_config = args.dataset_config is not None
 
+        self._routed_seed_given = args.seed is not None and args.seed != -1  # args_set_seed replaces None / -1
         train_util.args_set_seed(args)
 
         tokenize_strategy = self.get_tokenize_strategy(args)
@@ -2505,6 +2529,67 @@ class NetworkTrainer:
             logger.info("Injecting protected_tags_file into datasets...")
             for ds in train_dataset_group.datasets:
                 ds.protected_tags_file = args.protected_tags_file
+
+        # algo=routed-lokr: resolve and strip routing triggers BEFORE build_caption_variants / TE disk caching so Qwen3
+        # and *_anima_te.npz encode pure content captions without the routing token, and bad captions fail immediately.
+        if str(getattr(args, "network_module", "") or "").startswith("lycoris"):
+            _early_net_kw = {
+                item.split("=", 1)[0].strip(): item.split("=", 1)[1].strip()
+                for item in (getattr(args, "network_args", None) or [])
+                if isinstance(item, str) and "=" in item
+            }
+            if str(_early_net_kw.get("algo", "") or "").strip().lower() == "routed-lokr":
+                if getattr(args, "lycoris_stock", False):
+                    raise ValueError(
+                        "algo=routed-lokr exists only in the fixed LyCORIS paths (library/routed_lokr.py);"
+                        " remove --lycoris_stock / algo=routed-lokr 는 고친 경로에만 있습니다. --lycoris_stock 을 빼세요"
+                    )
+                from library import routed_lokr
+
+                self._routed_lokr_cfg = routed_lokr.parse_config(_early_net_kw)
+                routed_lokr.set_active_config(self._routed_lokr_cfg)
+                train_util.resolve_dataset_route_triggers(train_dataset_group, self._routed_lokr_cfg)
+                if val_dataset_group is not None:
+                    train_util.resolve_dataset_route_triggers(val_dataset_group, self._routed_lokr_cfg)
+                if self._routed_lokr_cfg.group_steps:
+                    # routed_group_steps / routed_expert_ratio (library/routed_group_steps.py): refuse what it cannot
+                    # plan and show the windows per route before the models load
+                    from library import routed_group_steps
+
+                    routed_group_steps.check_args(args, train_dataset_group, self._routed_lokr_cfg,
+                                                  seed_given=self._routed_seed_given)
+                    _rgs_counts = routed_group_steps.window_counts(
+                        {r: len(v) for r, v in routed_group_steps.rows_by_route(
+                            routed_group_steps.index_routes(train_dataset_group)).items()},
+                        args.gradient_accumulation_steps, self._routed_lokr_cfg.expert_ratio,
+                        self._routed_lokr_cfg.trainable_experts,
+                        routed_group_steps.effective_expert_cap(self._routed_lokr_cfg, args.gradient_accumulation_steps),
+                    )
+                    self._routed_group_counts = _rgs_counts
+                    for _line in routed_group_steps.summary_lines(
+                        _rgs_counts, self._routed_lokr_cfg, args.gradient_accumulation_steps
+                    ):
+                        logger.info(_line)
+                elif getattr(self._routed_lokr_cfg, "async_accum", False):
+                    from library import routed_async_accum, routed_group_steps
+
+                    routed_async_accum.check_args(args, train_dataset_group, self._routed_lokr_cfg,
+                                                  seed_given=self._routed_seed_given)
+                    _raa_g_ex = routed_async_accum.effective_expert_accum(
+                        self._routed_lokr_cfg, args.gradient_accumulation_steps
+                    )
+                    _raa_counts = routed_group_steps.window_counts(
+                        {r: len(v) for r, v in routed_group_steps.rows_by_route(
+                            routed_group_steps.index_routes(train_dataset_group)).items()},
+                        _raa_g_ex, self._routed_lokr_cfg.expert_ratio,
+                        self._routed_lokr_cfg.trainable_experts,
+                        routed_group_steps.effective_expert_cap(self._routed_lokr_cfg, _raa_g_ex),
+                    )
+                    self._routed_group_counts = _raa_counts
+                    for _line in routed_async_accum.summary_lines(
+                        _raa_counts, self._routed_lokr_cfg, args.gradient_accumulation_steps
+                    ):
+                        logger.info(_line)
         if args.log_caption_tag_dropout:
             logger.info("Enabling caption tag dropout logging for datasets...")
             for ds in train_dataset_group.datasets:
@@ -2595,6 +2680,15 @@ class NetworkTrainer:
         logger.info(f"preparing accelerator")
         accelerator = train_util.prepare_accelerator(args)
         logger.info(f"prepared accelerator on {accelerator.device}")
+        if getattr(self._routed_lokr_cfg, "group_steps", False):
+            from library import routed_group_steps
+
+            # refuse a multi-process run before the models load (routed_group_steps plans one batch stream)
+            routed_group_steps.check_args(args, train_dataset_group, self._routed_lokr_cfg, accelerator.num_processes)
+        elif getattr(self._routed_lokr_cfg, "async_accum", False):
+            from library import routed_async_accum
+
+            routed_async_accum.check_args(args, train_dataset_group, self._routed_lokr_cfg, accelerator.num_processes)
         is_main_process = accelerator.is_main_process
         cuda_memory.apply_memory_fraction(args, accelerator.device)  # before the models reach the GPU
         memlog = cuda_memory.MemLog(accelerator.device)
@@ -2721,16 +2815,19 @@ class NetworkTrainer:
         if (
             not self._lycoris_fix_on
             and getattr(args, "lycoris_stock", False)
-            and str(net_kwargs.get("algo", "") or "").lower() == "tsm-lokr"
+            and str(net_kwargs.get("algo", "") or "").lower() in ("tsm-lokr", "routed-lokr")
         ):
+            _only_algo = str(net_kwargs.get("algo", "")).lower()
             raise ValueError(
-                "algo=tsm-lokr exists only in the fixed LyCORIS paths (library/tsm_lokr.py); remove --lycoris_stock"
-                " / algo=tsm-lokr 는 고친 경로에만 있습니다. --lycoris_stock 을 빼세요"
+                f"algo={_only_algo} exists only in the fixed LyCORIS paths; remove --lycoris_stock"
+                f" / algo={_only_algo} 는 고친 경로에만 있습니다. --lycoris_stock 을 빼세요"
             )
         if self._lycoris_fix_on:
             create_kwargs = self._lycoris_fix_prepare_kwargs(net_kwargs)
             if self._lycoris_fix_algo == "tsm-lokr":
                 self._lycoris_fixes.check_tsm_lokr_args(args)
+            elif self._lycoris_fix_algo == "routed-lokr":
+                self._lycoris_fixes.check_routed_lokr_args(args)
 
         # if a new network is added in future, add if ~ then blocks for each network (;'∀')
         if args.dim_from_weights:
@@ -2857,6 +2954,18 @@ class NetworkTrainer:
          ) = train_util.prepare_optimizer(args, network, accelerator)
         if self._lycoris_fix_on:
             self._lycoris_fix_reapply_tsm_stage(network)  # prepare_optimizer_params unfroze the TSM experts
+        if getattr(self._routed_lokr_cfg, "group_steps", False):
+            from library import routed_group_steps
+
+            routed_group_steps.check_optimizer(optimizer, self._routed_lokr_cfg)  # routed_expert_ratio boost freeze
+        if self._routed_lokr_cfg is not None and (
+            getattr(self._routed_lokr_cfg, "async_accum", False)
+            or int(getattr(self._routed_lokr_cfg, "shared_freeze_steps", 0) or 0) > 0
+            or int(getattr(self._routed_lokr_cfg, "shared_freeze_epoch", 0) or 0) > 0
+        ):
+            from library import routed_async_accum
+
+            routed_async_accum.check_optimizer(optimizer, self._routed_lokr_cfg)
 
         # prepare dataloader
         # strategies are set here because they cannot be referenced in another process. Copy them with the dataset
@@ -2877,6 +2986,26 @@ class NetworkTrainer:
         if hasattr(train_dataset_group, "attach_epoch_value"):
             train_dataset_group.attach_epoch_value(current_epoch)
 
+        # routed_group_steps (library/routed_group_steps.py): the sampler yields one epoch of route windows of
+        # gradient_accumulation_steps micro-batches (len = windows x G, so the step counts below count windows)
+        routed_window_sampler = None
+        routed_async_sampler = None
+        if getattr(self._routed_lokr_cfg, "group_steps", False):
+            from library import routed_group_steps
+
+            routed_group_steps.check_args(args, train_dataset_group, self._routed_lokr_cfg, accelerator.num_processes)
+            routed_window_sampler = routed_group_steps.RoutedWindowSampler(
+                train_dataset_group, self._routed_lokr_cfg, args.gradient_accumulation_steps, args.seed, current_epoch
+            )
+        elif getattr(self._routed_lokr_cfg, "async_accum", False):
+            from library import routed_async_accum
+
+            routed_async_accum.check_args(args, train_dataset_group, self._routed_lokr_cfg, accelerator.num_processes)
+            routed_async_sampler = routed_async_accum.RoutedAsyncSampler(
+                train_dataset_group, self._routed_lokr_cfg, args.gradient_accumulation_steps, args.seed, current_epoch
+            )
+        _routed_sampler = routed_window_sampler or routed_async_sampler
+
         # the epoch loop's refreshes (--cache_aug_refresh_epochs) write new variants into this process's dataset, which
         # persistent workers would not see (review 2026-11-05)
         refreshes_train_dataset = aug_refresh_epochs > 0 and (
@@ -2886,7 +3015,8 @@ class NetworkTrainer:
         train_dataloader = torch.utils.data.DataLoader(
             train_dataset_group,
             batch_size=1,
-            shuffle=True,
+            shuffle=_routed_sampler is None,
+            sampler=_routed_sampler,
             collate_fn=collator,
             num_workers=n_workers,
             persistent_workers=train_util.dataloader_persistent_workers(
@@ -3291,6 +3421,30 @@ class NetworkTrainer:
         if args.full_fp16:
             train_util.patch_accelerator_for_fp16_training(accelerator)
 
+        routed_async_controller = None
+        routed_standalone_freeze = None
+        if self._routed_lokr_cfg is not None:
+            if getattr(self._routed_lokr_cfg, "async_accum", False):
+                from library import routed_async_accum
+
+                routed_async_controller = routed_async_accum.RoutedAsyncController(
+                    accelerator.unwrap_model(network),
+                    optimizer,
+                    self._routed_lokr_cfg,
+                    args.gradient_accumulation_steps,
+                    sampler=routed_async_sampler,
+                    log=logger,
+                )
+            elif (
+                int(getattr(self._routed_lokr_cfg, "shared_freeze_steps", 0) or 0) > 0
+                or int(getattr(self._routed_lokr_cfg, "shared_freeze_epoch", 0) or 0) > 0
+            ):
+                from library import routed_async_accum
+
+                routed_standalone_freeze = routed_async_accum.StandaloneSharedFreezeController(
+                    accelerator.unwrap_model(network), self._routed_lokr_cfg, log=logger
+                )
+
         # before resuming make hook for saving/loading to save/load the network weights only
         def save_model_hook(models, weights, output_dir):
             # pop weights of other models than network to save only network weights
@@ -3352,6 +3506,11 @@ class NetworkTrainer:
                 with open(qmc_state_file, "w", encoding="utf-8") as f:
                     json.dump(_qmc_mgr.state_dict(), f)
 
+            if routed_async_controller is not None:
+                routed_async_controller.save_state(output_dir)
+            elif routed_standalone_freeze is not None:
+                routed_standalone_freeze.save_state(output_dir)
+
         steps_from_state = None
 
         def load_model_hook(models, input_dir):
@@ -3407,11 +3566,18 @@ class NetworkTrainer:
                     _qmc_mgr = _QMCSequenceManager(method=_qmc_method, seed=_qmc_seed, rank=_qmc_rank)
                     _qmc_mgr.load_state_dict(qmc_state)
 
+            if routed_async_controller is not None:
+                routed_async_controller.load_state(input_dir)
+            elif routed_standalone_freeze is not None:
+                routed_standalone_freeze.load_state(input_dir)
+
         accelerator.register_save_state_pre_hook(save_model_hook)
         accelerator.register_load_state_pre_hook(load_model_hook)
 
         # resumeする
         train_util.resume_from_local_or_hf_if_specified(accelerator, args)
+        if routed_async_controller is not None:
+            routed_async_controller.refresh_optimizer_groups()
 
         # Observe actual storage after dtype casts, Accelerate preparation and resume.
         self.precision_reporter = PrecisionReporter(logger, enabled=accelerator.is_main_process)
@@ -3439,6 +3605,18 @@ class NetworkTrainer:
         )
         accelerator.print(f"  num reg images / 正則化画像の数: {train_dataset_group.num_reg_images}")
         accelerator.print(f"  num batches per epoch / 1epochのバッチ数: {len(train_dataloader)}")
+        if routed_window_sampler is not None:
+            for _line in routed_group_steps.summary_lines(
+                routed_window_sampler.counts, self._routed_lokr_cfg, args.gradient_accumulation_steps
+            ):
+                accelerator.print(f"  {_line}")
+        elif routed_async_sampler is not None:
+            from library import routed_async_accum
+
+            for _line in routed_async_accum.summary_lines(
+                routed_async_sampler.counts, self._routed_lokr_cfg, args.gradient_accumulation_steps
+            ):
+                accelerator.print(f"  {_line}")
         if step_rows:
             last_rows = rows_per_epoch - (len(train_dataloader) - 1) * step_rows
             accelerator.print(
@@ -3562,6 +3740,18 @@ class NetworkTrainer:
             "ss_adv_rff_seed": self.adv_rff_seed if self.adv_scale > 0.0 else None,
             "ss_adv_snr_weighting": bool(self.adv_snr_weighting) if self.adv_scale > 0.0 else None,
         }
+        if routed_window_sampler is not None:  # routed_group_steps: the keys exist only with the feature on
+            metadata.update(routed_group_steps.metadata(
+                routed_window_sampler.counts, self._routed_lokr_cfg, args.gradient_accumulation_steps,
+                routed_window_sampler.seed,
+            ))
+        elif routed_async_sampler is not None:
+            from library import routed_async_accum
+
+            metadata.update(routed_async_accum.metadata(
+                routed_async_sampler.counts, self._routed_lokr_cfg, args.gradient_accumulation_steps,
+                routed_async_sampler.seed,
+            ))
 
         self.update_metadata(metadata, args)  # architecture specific metadata
 
@@ -3738,6 +3928,11 @@ class NetworkTrainer:
                 metadata["ss_new_sd_model_hash"] = train_util.calculate_sha256(sd_model_name)
                 sd_model_name = os.path.basename(sd_model_name)
             metadata["ss_sd_model_name"] = sd_model_name
+        if self._lycoris_fix_on and self._lycoris_fix_algo == "routed-lokr":
+            # routed_parent: a parent trained on another base stops here, not at the first save after an epoch
+            self._lycoris_fixes.check_routed_parent_base(
+                accelerator.unwrap_model(network), metadata.get("ss_new_sd_model_hash", ""), logger
+            )
 
         if args.vae is not None:
             vae_name = args.vae
@@ -3788,21 +3983,34 @@ class NetworkTrainer:
         resumed_step = initial_step
         epoch_to_start = 0
         if initial_step > 0:
-            if args.skip_until_initial_step:
+            from library.routed_group_steps import resume_start as routed_group_steps_resume_start
+
+            if args.skip_until_initial_step or _routed_sampler is not None:
                 # if skip_until_initial_step is specified, load data and discard it to ensure the same data is used
+                # (routed_group_steps / routed_async_accum always do: the epoch's plan must continue at the exact batch)
                 if not args.resume:
                     logger.info(
                         f"initial_step is specified but not resuming. lr scheduler will be started from the beginning / initial_stepが指定されていますがresumeしていないため、lr schedulerは最初から始まります"
                     )
-                update_steps_per_epoch = math.ceil(len(train_dataloader) / args.gradient_accumulation_steps)
-                epoch_to_start = resumed_step // update_steps_per_epoch
-                # Calculate exactly how many batches to skip in the starting epoch
-                initial_step = (resumed_step % update_steps_per_epoch) * args.gradient_accumulation_steps
+                epoch_to_start, initial_step = routed_group_steps_resume_start(
+                    resumed_step, len(train_dataloader), args.gradient_accumulation_steps, True
+                )
+                if routed_window_sampler is not None and not args.skip_until_initial_step:
+                    logger.info(
+                        "routed_group_steps: resuming at the exact window (skip_until_initial_step is implied)"
+                        " / routed_group_steps: 재개 시 정확한 묶음 위치까지 건너뜁니다(skip_until_initial_step 자동 적용)"
+                    )
+                elif routed_async_sampler is not None and not args.skip_until_initial_step:
+                    logger.info(
+                        "routed_async_accum: resuming at the exact planned batch (skip_until_initial_step is implied)"
+                        " / routed_async_accum: 재개 시 계획된 정확한 배치 위치까지 건너뜁니다(skip_until_initial_step 자동 적용)"
+                    )
                 logger.info(f"skipping {epoch_to_start} epochs and {initial_step} batches / {epoch_to_start}エポックと{initial_step}バッチをスキップします")
             else:
                 # if not, only epoch no is skipped for informative purpose
-                epoch_to_start = resumed_step // math.ceil(len(train_dataloader) / args.gradient_accumulation_steps)
-                initial_step = 0  # do not skip
+                epoch_to_start, initial_step = routed_group_steps_resume_start(
+                    resumed_step, len(train_dataloader), args.gradient_accumulation_steps, False
+                )  # initial_step = 0: do not skip
 
         global_step = resumed_step
 
@@ -4216,9 +4424,18 @@ class NetworkTrainer:
                     chunks = self.split_batch_for_backward(args, accelerator, batch, unet)
                     rows_norm = micro_batch.rows_norm(args, batch)  # --batch_loss_norm_rows: rows / N, else 1.0
                     loss = pre_scaling_loss = loss_scaled = None
+                    if routed_async_controller is not None:
+                        _raa_ids = batch.get("route_expert_ids") if isinstance(batch, dict) else None
+                        _raa_xonly = bool(batch.get("routed_expert_only", False)) if isinstance(batch, dict) else False
+                        routed_async_controller.before_micro_step(_raa_ids, expert_only=_raa_xonly, optimizer=optimizer)
                     for sub_batch, chunk_weight in chunks:
                         if self._lycoris_fix_on:
-                            self._lycoris_fix_defer_clear = True  # keep the T-LoRA mask / TSM timestep until backward
+                            self._lycoris_fix_defer_clear = True  # keep the T-LoRA mask / TSM timestep / route until backward
+                            if self._lycoris_fix_algo == "routed-lokr" and "route_expert_ids" in sub_batch:
+                                self._lycoris_fixes.set_route_experts(
+                                    accelerator.unwrap_model(network), sub_batch["route_expert_ids"],
+                                    expert_only=bool(sub_batch.get("routed_expert_only", False)),
+                                )
                         self.on_micro_step_start(args, accelerator, sub_batch, unet)
                         c_loss, c_pre_scaling_loss, c_loss_scaled = self.process_batch(
                             sub_batch,
@@ -4297,72 +4514,91 @@ class NetworkTrainer:
                     if self.adaptive_manager is not None and accelerator.sync_gradients:
                         self.compute_adaptive_delta_before_step(unet, noise_scheduler, weight_dtype, accelerator, global_step)
 
-                    if _use_step_func:
-                        # the function value at the scale the gradient got (--batch_loss_norm_rows): a Polyak step
-                        # (f - f*) / |g|^2 needs f and g on the same scale; 1.0 when the flag is off
-                        _step_func_loss_accum += loss.detach().item() * rows_norm
-
-                    if accelerator.sync_gradients:
-                        self.all_reduce_network(accelerator, network)  # sync DDP grad manually
-
-                        # Sync and clip EDM2 gradients
-                        if args.edm2_loss_weighting:
-                            self.all_reduce_edm2_model(accelerator, edm2_model)
-
-                        if args.max_grad_norm != 0.0 or args.edm2_loss_weighting:
-                            accelerator.unscale_gradients()
-
-                        if args.max_grad_norm != 0.0:
-                            params_to_clip = accelerator.unwrap_model(network).get_trainable_params()
-                            torch.nn.utils.clip_grad_norm_(params_to_clip, args.max_grad_norm)
-
-                        if args.edm2_loss_weighting:
-                            # Use edm2-specific grad norm if provided, otherwise use max_grad_norm
-                            edm2_grad_norm = (args.edm2_loss_weighting_max_grad_norm
-                                             if args.edm2_loss_weighting_max_grad_norm is not None
-                                             else args.max_grad_norm)
-                            if edm2_grad_norm != 0.0:
-                                edm2_params = list(accelerator.unwrap_model(edm2_model).parameters())
-                                torch.nn.utils.clip_grad_norm_(edm2_params, edm2_grad_norm)
-
-                        #if hasattr(network, "update_grad_norms"):
-                        #    network.update_grad_norms()
-                        #if hasattr(network, "update_norms"):
-                        #    network.update_norms()
-
-                    if accelerator.sync_gradients:
-                        self.precision_reporter.log_gradients(optimizer)
-
-                    if _use_step_func:
-                        # Schedulefree-plus optimizers (e.g. AdamWScheduleFreePlus) use
-                        # step_func(function_value) instead of step(). step_func reads p.grad
-                        # directly, so gradients must be unscaled for mixed precision.
-                        # The Polyak step size requires the current loss value.
+                    if routed_async_controller is not None:
+                        _raa_outcome = routed_async_controller.after_micro_step(
+                            optimizer, max_grad_norm=args.max_grad_norm
+                        )
                         if accelerator.sync_gradients:
-                            if not (args.max_grad_norm != 0.0 or args.edm2_loss_weighting):
-                                # Gradients weren't unscaled above; do it now so step_func
-                                # sees correctly-scaled gradients.
-                                accelerator.unscale_gradients()
-                            avg_loss = _step_func_loss_accum / accumulation_counter
-                            _raw_optimizer.step_func(avg_loss)
-                            _step_func_loss_accum = 0.0
-                            # accelerate's optimizer.step() normally calls GradScaler.step()
-                            # + update(), but step_func bypasses this. Update the scaler to
-                            # reset its per-optimizer "unscaled" state so the next
-                            # unscale_gradients() call doesn't raise RuntimeError, and to
-                            # allow the scale factor to be adjusted.
-                            scaler = getattr(optimizer, 'scaler', None)
-                            if scaler is not None:
-                                scaler.update()
+                            if args.edm2_loss_weighting:
+                                self.all_reduce_edm2_model(accelerator, edm2_model)
+                                edm2_grad_norm = (
+                                    args.edm2_loss_weighting_max_grad_norm
+                                    if args.edm2_loss_weighting_max_grad_norm is not None
+                                    else args.max_grad_norm
+                                )
+                                if edm2_grad_norm != 0.0:
+                                    edm2_params = list(accelerator.unwrap_model(edm2_model).parameters())
+                                    torch.nn.utils.clip_grad_norm_(edm2_params, edm2_grad_norm)
+                            self.precision_reporter.log_gradients(optimizer)
+                        self.precision_reporter.log_optimizer_state(
+                            optimizer,
+                            sync_gradients=accelerator.sync_gradients,
+                            step_was_skipped=_raa_outcome.overflow,
+                        )
+                        lr_scheduler.step()
                     else:
-                        optimizer.step()
-                    self.precision_reporter.log_optimizer_state(
-                        optimizer,
-                        sync_gradients=accelerator.sync_gradients,
-                        step_was_skipped=getattr(optimizer, "step_was_skipped", False),
-                    )
-                    lr_scheduler.step()
-                    optimizer.zero_grad(set_to_none=True)
+                        if _use_step_func:
+                            # the function value at the scale the gradient got (--batch_loss_norm_rows): a Polyak step
+                            # (f - f*) / |g|^2 needs f and g on the same scale; 1.0 when the flag is off
+                            _step_func_loss_accum += loss.detach().item() * rows_norm
+
+                        if accelerator.sync_gradients:
+                            self.all_reduce_network(accelerator, network)  # sync DDP grad manually
+
+                            # Sync and clip EDM2 gradients
+                            if args.edm2_loss_weighting:
+                                self.all_reduce_edm2_model(accelerator, edm2_model)
+
+                            if args.max_grad_norm != 0.0 or args.edm2_loss_weighting:
+                                accelerator.unscale_gradients()
+
+                            if args.max_grad_norm != 0.0:
+                                params_to_clip = accelerator.unwrap_model(network).get_trainable_params()
+                                torch.nn.utils.clip_grad_norm_(params_to_clip, args.max_grad_norm)
+
+                            if args.edm2_loss_weighting:
+                                # Use edm2-specific grad norm if provided, otherwise use max_grad_norm
+                                edm2_grad_norm = (args.edm2_loss_weighting_max_grad_norm
+                                                 if args.edm2_loss_weighting_max_grad_norm is not None
+                                                 else args.max_grad_norm)
+                                if edm2_grad_norm != 0.0:
+                                    edm2_params = list(accelerator.unwrap_model(edm2_model).parameters())
+                                    torch.nn.utils.clip_grad_norm_(edm2_params, edm2_grad_norm)
+
+                        if accelerator.sync_gradients:
+                            self.precision_reporter.log_gradients(optimizer)
+
+                        _standalone_shared_had_grad = False
+                        if routed_standalone_freeze is not None and accelerator.sync_gradients and not routed_standalone_freeze.shared_frozen:
+                            _standalone_shared_had_grad = any(
+                                p.grad is not None
+                                for m in routed_standalone_freeze.modules
+                                for p in m.shared.parameters()
+                            )
+
+                        if _use_step_func:
+                            if accelerator.sync_gradients:
+                                if not (args.max_grad_norm != 0.0 or args.edm2_loss_weighting):
+                                    accelerator.unscale_gradients()
+                                avg_loss = _step_func_loss_accum / accumulation_counter
+                                _raw_optimizer.step_func(avg_loss)
+                                _step_func_loss_accum = 0.0
+                                scaler = getattr(optimizer, 'scaler', None)
+                                if scaler is not None:
+                                    scaler.update()
+                        else:
+                            optimizer.step()
+                        self.precision_reporter.log_optimizer_state(
+                            optimizer,
+                            sync_gradients=accelerator.sync_gradients,
+                            step_was_skipped=getattr(optimizer, "step_was_skipped", False),
+                        )
+                        lr_scheduler.step()
+                        optimizer.zero_grad(set_to_none=True)
+                        if routed_standalone_freeze is not None and accelerator.sync_gradients:
+                            routed_standalone_freeze.on_sync_step_after_optimizer(
+                                _standalone_shared_had_grad and not getattr(optimizer, "step_was_skipped", False)
+                            )
 
                     # Weight noising: inject Gaussian noise into adapter params
                     # after optimizer step (inspired by ai-toolkit-perceptual).
@@ -4597,8 +4833,13 @@ class NetworkTrainer:
 
             # END OF EPOCH
             self.on_epoch_end(args, accelerator, epoch, global_step)
+            _routed_ep_logs = {}
+            if routed_async_controller is not None:
+                _routed_ep_logs = routed_async_controller.on_epoch_end(current_epoch.value)
+            elif routed_standalone_freeze is not None:
+                _routed_ep_logs = routed_standalone_freeze.on_epoch_end(current_epoch.value)
             if is_tracking:
-                logs = {"loss/epoch_average": loss_recorder.average}
+                logs = {"loss/epoch_average": loss_recorder.average, **_routed_ep_logs}
                 accelerator.log(logs, step=global_step)
 
             accelerator.wait_for_everyone()

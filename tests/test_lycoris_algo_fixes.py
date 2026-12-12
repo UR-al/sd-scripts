@@ -942,6 +942,19 @@ def _oft_run(m, x, checkpoint=False, autocast=False):
     return res
 
 
+def _diag_oft_bypass_reference(self, x, scale=1, diff=False):
+    """Stock no-dropout bypass math with reshape: its einsum result need not be contiguous.
+
+    The installed LyCORIS calls view there and crashes even against the pre-routed HEAD.
+    Keep this layout correction in the reference only; production OFT stays unchanged.
+    """
+    assert not diff and not self.rescaled and self.dropout == 0
+    base = self.org_forward(x)
+    blocks = base.reshape(*base.shape[:-1], self.block_num, self.block_size)
+    rotation = self._apply_multiplicative_dropout(self.get_r()) * scale + (1 - scale) * self.I
+    return torch.einsum("k n m, ... k n -> ... k m", rotation, blocks).reshape(base.shape)
+
+
 _OFT_CASES = [  # (algo, bypass, x shape, out features, bias, multiplier, rescaled, constraint)
     ("diag-oft", False, (6, 32), 32, True, 1.0, False, 0.0),
     ("diag-oft", False, (2, 5, 64), 128, False, 0.7, True, 0.0),
@@ -974,7 +987,10 @@ def test_oft_output_rotation_matches_rebuilt_weight(case, max_block, monkeypatch
             with _OftSpeedOff():
                 if dtype == torch.float64:
                     cls.get_r = _get_r64
-                ref = _oft_run(_oft_module(algo, shape[-1], o, dtype, bias, bypass, mult, rescaled, constraint), x, ckpt)
+                reference = _oft_module(algo, shape[-1], o, dtype, bias, bypass, mult, rescaled, constraint)
+                if algo == "diag-oft" and bypass:
+                    reference._bypass_forward = types.MethodType(_diag_oft_bypass_reference, reference)
+                ref = _oft_run(reference, x, ckpt)
             monkeypatch.undo()
             monkeypatch.setattr(laf, "_OFT_MAX_BLOCK", max_block)
             assert got.keys() == ref.keys()

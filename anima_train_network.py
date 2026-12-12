@@ -262,9 +262,39 @@ def validate_block_compile_args(args) -> None:
         refuse("--anima_block_compile_recompile_limit must be >= 8")
 
 
+def _is_routed_lokr_args(args) -> bool:
+    if not str(getattr(args, "network_module", "") or "").startswith("lycoris"):
+        return False
+    net_kwargs = dict(item.split("=", 1) for item in (getattr(args, "network_args", None) or []) if "=" in item)
+    return str(net_kwargs.get("algo", "") or "").strip().lower() == "routed-lokr"
+
+
+def _disable_ckpt_reuse_for_routed_lokr(args) -> bool:
+    """algo=routed-lokr changes the active expert per micro-step, so single-adapter merged-weight checkpoint caching
+    (--anima_ckpt_nograd_merged / --anima_ckpt_reuse_attn, enabled in config_anima29.toml) cannot apply; force both off
+    with a clear notice."""
+    nograd = bool(getattr(args, "anima_ckpt_nograd_merged", False))
+    reuse = bool(getattr(args, "anima_ckpt_reuse_attn", False))
+    if not (nograd or reuse) or not _is_routed_lokr_args(args):
+        return False
+    args.anima_ckpt_nograd_merged = False
+    args.anima_ckpt_reuse_attn = False
+    anima_models.CKPT_NOGRAD_MERGED = False
+    anima_models.CKPT_REUSE_ATTN = False
+    logger.warning(
+        "Anima: algo=routed-lokr switches the active expert per micro-step; forcing"
+        " anima_ckpt_nograd_merged=False and anima_ckpt_reuse_attn=False (saves ~4.7 GiB merged-cache VRAM)"
+        " / algo=routed-lokr 는 마이크로스텝마다 활성 전문가가 바뀌므로 anima_ckpt_nograd_merged 와"
+        " anima_ckpt_reuse_attn 을 자동으로 끕니다"
+    )
+    return True
+
+
 def validate_ckpt_reuse_args(args) -> None:
     """--anima_ckpt_nograd_merged / --anima_ckpt_reuse_attn (library/anima_models.py NoGradFirstPassCheckpointer): refused
     where the switch would silently do nothing or cannot work. Raises ValueError."""
+    if _disable_ckpt_reuse_for_routed_lokr(args):
+        return
     nograd = bool(getattr(args, "anima_ckpt_nograd_merged", False))
     reuse = bool(getattr(args, "anima_ckpt_reuse_attn", False))
     if not (nograd or reuse):
@@ -877,18 +907,28 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
 
                 prompts = train_util.load_prompts(args.sample_prompts)
                 sample_prompts_te_outputs = {}
+                rcfg = getattr(self, "_routed_lokr_cfg", None)
                 with accelerator.autocast(), torch.no_grad():
                     for prompt_dict in prompts:
-                        for p in [prompt_dict.get("prompt", ""), prompt_dict.get("negative_prompt", "")]:
+                        for idx_p, p in enumerate([prompt_dict.get("prompt", ""), prompt_dict.get("negative_prompt", "")]):
                             # --anima_sample_like_inference: escapes processed as ComfyUI / Forge do; the lookup in
                             # anima_train_utils._sample_image_inference applies the same function
                             p = anima_train_utils.sample_prompt_text(p, args)
-                            if p not in sample_prompts_te_outputs:
-                                logger.info(f"  cache TE outputs for: {p}")
-                                tokens_and_masks = tokenize_strategy.tokenize(p)
-                                sample_prompts_te_outputs[p] = text_encoding_strategy.encode_tokens(
+                            encode_text = p
+                            if idx_p == 0 and rcfg is not None and p:
+                                from library import routed_lokr
+
+                                _, encode_text = routed_lokr.parse_caption_trigger(
+                                    p, rcfg, path=args.sample_prompts, allow_unmatched=True
+                                )
+                            if encode_text not in sample_prompts_te_outputs:
+                                logger.info(f"  cache TE outputs for: {encode_text}")
+                                tokens_and_masks = tokenize_strategy.tokenize(encode_text)
+                                sample_prompts_te_outputs[encode_text] = text_encoding_strategy.encode_tokens(
                                     tokenize_strategy, text_encoders, tokens_and_masks
                                 )
+                            if p not in sample_prompts_te_outputs:
+                                sample_prompts_te_outputs[p] = sample_prompts_te_outputs[encode_text]
                 self.sample_prompts_te_outputs = sample_prompts_te_outputs
 
             accelerator.wait_for_everyone()
@@ -1485,7 +1525,7 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
             logger.warning("--anima_block_compile: no bucket resolutions known; every token count compiles its own graph")
         bands = anima_block_compile.plan_bands(counts, args.anima_block_compile_dynamic,
                                               widen=float(args.anima_block_compile_band_widen))
-        skip = self._lycoris_fixes.mixed_timestep_chunk if getattr(self, "_lycoris_fix_on", False) else None
+        skip = self._lycoris_fixes.mixed_block_compile_chunk if getattr(self, "_lycoris_fix_on", False) else None
         # the per-module caches the fixed paths fill on the first forward (a .item() each for LoKr) must be warm before
         # the first trace: traced cold, the first call breaks the graph and dynamo keeps those fragments
         primed = self._lycoris_fixes.prime_module_caches(network) if getattr(self, "_lycoris_fix_on", False) else 0
@@ -1496,19 +1536,61 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
             logger.warning("--anima_block_compile with --split_attn: the per-row slice by the seqlens tensor is a graph break"
                            " inside every attention call (the Blocks still run, in pieces); attn_mode torch without"
                            " split_attn compiles whole")
+        rcfg = getattr(self, "_routed_lokr_cfg", None)
+        rcounts = getattr(self, "_routed_group_counts", None)
+        effective_recompile_limit = int(args.anima_block_compile_recompile_limit)
+        _routed_compile_msg = None
+        _routed_compile_warn = False
+        if rcfg is not None and rcounts and (getattr(rcfg, "group_steps", False) or getattr(rcfg, "async_accum", False)):
+            from library import routed_async_accum, routed_group_steps
+
+            if getattr(rcfg, "async_accum", False) or routed_async_accum.has_shared_freeze(rcfg):
+                variants = routed_async_accum.compile_variants(rcounts, rcfg)
+                mode_tag = "routed_async_accum" if getattr(rcfg, "async_accum", False) else "routed_group_steps+freeze"
+                graphs = 2 * variants * (3 if args.gradient_checkpointing else 1) * max(1, len(bands or ()))
+                if graphs > effective_recompile_limit:
+                    logger.info(
+                        f"{mode_tag}: auto-raising block-compile recompile_limit from {effective_recompile_limit} to"
+                        f" {graphs} to cover Phase 1 + Phase 2 frozen-shared route variants / 1단계+2단계 라우트"
+                        f" 그래프를 수용하도록 recompile_limit 을 {effective_recompile_limit} -> {graphs} 로 상향합니다"
+                    )
+                    effective_recompile_limit = graphs
+                _routed_compile_msg = (
+                    f"{mode_tag}: {variants} route variants x {max(1, len(bands or ()))} bands -> up to {graphs} graphs"
+                    f" per Block (recompile_limit {effective_recompile_limit}) / 라우트 변형 {variants}개 x 밴드"
+                    f" {max(1, len(bands or ()))}개 -> 블록당 최대 {graphs}개 그래프(recompile_limit {effective_recompile_limit})"
+                )
+            else:
+                # graphs per Block: 2 (Block 0's bf16 input vs the fp32 residual) x route variants x checkpointing regimes
+                # x bands (the --anima_block_compile_recompile_limit help)
+                variants = routed_group_steps.compile_variants(rcounts, rcfg)
+                graphs = 2 * variants * (3 if args.gradient_checkpointing else 1) * max(1, len(bands or ()))
+                _routed_compile_msg = (
+                    f"routed_group_steps: {variants} route variants x {max(1, len(bands or ()))} bands -> up to {graphs} graphs"
+                    f" per Block (recompile_limit {effective_recompile_limit}) / 라우트 변형 {variants}개 x 밴드"
+                    f" {max(1, len(bands or ()))}개 -> 블록당 최대 {graphs}개 그래프(recompile_limit {effective_recompile_limit})"
+                )
+                _routed_compile_warn = graphs > effective_recompile_limit
+
         state = anima_block_compile.compile_blocks(
             anima,
             bands=bands,
             backend=args.anima_block_compile_backend,
             mode=args.anima_block_compile_mode,
             dynamic=args.anima_block_compile_dynamic,
-            recompile_limit=int(args.anima_block_compile_recompile_limit),
+            recompile_limit=effective_recompile_limit,
             soft_marks=True if getattr(args, "anima_block_compile_soft_marks", False) else None,
             skip_call=skip,
             stream_fp32=bool(getattr(args, "anima_stream_fp32", False)),
         )
         anima_block_compile.apply_activation_memory_budget(float(args.anima_activation_memory_budget),
                                                            bool(args.gradient_checkpointing))
+        if _routed_compile_msg is not None:
+            if _routed_compile_warn:
+                logger.warning(_routed_compile_msg + "; past the limit dynamo runs the Blocks eager: raise"
+                               " --anima_block_compile_recompile_limit / 한도를 넘으면 블록이 eager 로 돕니다")
+            else:
+                logger.info(_routed_compile_msg)
         accelerator.print(
             f"block compile: {len(anima.blocks)} Blocks compiled per call (backend {args.anima_block_compile_backend},"
             f" mode {args.anima_block_compile_mode or 'default'}, {args.anima_block_compile_dynamic} bands"
@@ -1587,6 +1669,39 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
 
         text_encoding_strategy = strategy_base.TextEncodingStrategy.get_strategy()
         tokenize_strategy = strategy_base.TokenizeStrategy.get_strategy()
+        on_prompt_start = on_prompt_end = None
+        if getattr(self, "_lycoris_fix_on", False) and getattr(self, "_lycoris_fix_algo", "") == "routed-lokr":
+            from library import routed_lokr
+
+            rcfg = getattr(self, "_routed_lokr_cfg", None) or routed_lokr.ACTIVE_CONFIG
+            net_unwrapped = accelerator.unwrap_model(self.network) if getattr(self, "network", None) is not None else None
+            if rcfg is not None and net_unwrapped is not None:
+                saved_prompts: dict = {}
+
+                def _routed_prompt_start(prompt_dict, _acc):
+                    raw_p = prompt_dict.get("prompt", "")
+                    expert_id, stripped_p = routed_lokr.parse_caption_trigger(
+                        raw_p, rcfg, path="sample_prompts", allow_unmatched=True
+                    )
+                    if rcfg.is_frozen_expert(expert_id):
+                        # routed_parent: check_routed_lokr_args refuses these at start; a prompt that still gets here
+                        # renders the frozen shared branch only instead of stopping the run
+                        logger.warning(f"routed-lokr append: sample prompt uses parent trigger"
+                                       f" {rcfg.triggers[expert_id]!r} (not loaded); rendering the shared branch only")
+                        expert_id = -1
+                    self._lycoris_fixes.set_route_experts(net_unwrapped, [expert_id])
+                    if rcfg.strip_trigger and stripped_p != raw_p:
+                        saved_prompts[id(prompt_dict)] = raw_p
+                        prompt_dict["prompt"] = stripped_p
+
+                def _routed_prompt_end(prompt_dict):
+                    orig_p = saved_prompts.pop(id(prompt_dict), None)
+                    if orig_p is not None:
+                        prompt_dict["prompt"] = orig_p
+                    self._lycoris_fixes.clear_route_experts(net_unwrapped)
+
+                on_prompt_start, on_prompt_end = _routed_prompt_start, _routed_prompt_end
+
         with anima_block_compile.pause():  # --anima_block_compile: sampling runs the eager Blocks (no extra graphs)
             anima_train_utils.sample_images(
                 accelerator,
@@ -1599,6 +1714,8 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
                 tokenize_strategy,
                 text_encoding_strategy,
                 self.sample_prompts_te_outputs,
+                on_prompt_start=on_prompt_start,
+                on_prompt_end=on_prompt_end,
             )
         self.after_sample_images()
 
@@ -2117,6 +2234,7 @@ def prepare_anima_runtime(args) -> None:
     # torch.compile would nest inside the Block graphs (recompile-budget storms), so both stay eager there.
     anima_models.enable_elementwise_compile(not args.anima_no_compile and not block_compile)
     anima_models.ADALN_HOIST = bool(getattr(args, "anima_adaln_hoist", False))
+    _disable_ckpt_reuse_for_routed_lokr(args)
     # the plain Block checkpoint with a no-grad first pass + cached merged LoKr weights / the stored self-attention output
     anima_models.CKPT_NOGRAD_MERGED = bool(getattr(args, "anima_ckpt_nograd_merged", False))
     anima_models.CKPT_REUSE_ATTN = bool(getattr(args, "anima_ckpt_reuse_attn", False))

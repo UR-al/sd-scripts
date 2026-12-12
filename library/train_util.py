@@ -243,6 +243,15 @@ class ImageInfo:
         # resolution jitter: in-memory latents per jitter resolution
         # {(reso_side): (latents, latents_flipped, alpha_mask, original_size, crop_ltrb)}
         self.latents_by_reso: Dict[int, tuple] = {}
+        # routed-lokr: deterministic expert index resolved from caption trigger at dataset init
+        self.route_expert_id: Optional[int] = None
+
+
+def resolve_dataset_route_triggers(dataset_group: Any, cfg: Any) -> Dict[str, int]:
+    """Resolve and validate routing triggers across `dataset_group` for `algo=routed-lokr` (library/routed_lokr.py)."""
+    from library import routed_lokr
+
+    return routed_lokr.resolve_dataset_route_triggers(dataset_group, cfg)
 
 
 class BucketManager:
@@ -2657,12 +2666,14 @@ class BaseDataset(torch.utils.data.Dataset):
         flippeds = []  # 変数名が微妙
         text_encoder_outputs_list = []
         custom_attributes = []
+        route_expert_ids = []
         inpainting_masks = []
         masked_images = []
 
         for image_key in bucket[image_index : image_index + bucket_batch_size]:
             image_info = self.image_data[image_key]
             subset = self.image_to_subset[image_key]
+            route_expert_ids.append(getattr(image_info, "route_expert_id", None))
 
             # effective bucket assignment for this batch (differs from canonical for jitter batches)
             if jitter_reso is not None:
@@ -3030,6 +3041,10 @@ class BaseDataset(torch.utils.data.Dataset):
         example["flippeds"] = flippeds
 
         example["network_multipliers"] = torch.FloatTensor([self.network_multiplier] * len(captions))
+        if any(r is not None for r in route_expert_ids):
+            example["route_expert_ids"] = torch.tensor(
+                [-1 if r is None else int(r) for r in route_expert_ids], dtype=torch.long
+            )
 
         if self.debug_dataset:
             example["image_keys"] = bucket[image_index : image_index + bucket_batch_size]
@@ -4118,6 +4133,13 @@ class DatasetGroup(torch.utils.data.ConcatDataset):
             self.num_train_images += dataset.num_train_images
             self.num_reg_images += dataset.num_reg_images
             self.num_val_images += dataset.num_val_images
+
+    def __getitem__(self, idx):
+        if isinstance(idx, tuple):  # a routed_group_steps sampler tuple (library/routed_group_steps.py)
+            from library import routed_group_steps
+
+            return routed_group_steps.fetch_example(self, super().__getitem__, idx)
+        return super().__getitem__(idx)
 
     def add_replacement(self, str_from, str_to):
         for dataset in self.datasets:
