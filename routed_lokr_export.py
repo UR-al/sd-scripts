@@ -316,35 +316,66 @@ def reconstruct_bundle_delta(
     return total
 
 
-def export_bundle_components(bundle_path: str, out_dir: str, overwrite: bool = False) -> Dict[str, str]:
-    """Unpack each component (`anchor`, `diff_k`) of `*.slider.safetensors` into standalone standard Kohya LoRA files."""
-    with safe_open(bundle_path, framework="pt", device="cpu") as f:
-        meta = f.metadata() or {}
-        all_keys = list(f.keys())
-        by_comp: Dict[str, Dict[str, torch.Tensor]] = {}
-        for k in all_keys:
-            comp, rest = k.split(".", 1)
-            by_comp.setdefault(comp, {})[rest] = f.get_tensor(k)
+def _overlaps(target, sources):
+    canonical = os.path.normcase(os.path.realpath(target))
+    for path in sources:
+        if path and (canonical == os.path.normcase(os.path.realpath(path)) or (
+            os.path.exists(target) and os.path.exists(path) and os.path.samefile(target, path)
+        )):
+            return True
+    return False
 
-    os.makedirs(out_dir, exist_ok=True)
+
+def _component_paths(bundle_path, out_dir, components, overwrite, protected=()):
     stem = os.path.splitext(os.path.basename(bundle_path))[0]
     if stem.endswith(".slider"):
-        stem = stem[: -len(".slider")]
-    written: Dict[str, str] = {}
-    for comp, sd in sorted(by_comp.items()):
+        stem = stem[:-len(".slider")]
+    targets = {}
+    for comp in sorted(components):
+        if not re.fullmatch(r"anchor|diff_[0-9]+", comp):
+            raise ValueError(f"Invalid slider component name: {comp!r}")
         target = os.path.join(out_dir, f"{stem}_{comp}.safetensors")
-        if os.path.exists(target) and not overwrite:
+        if _overlaps(target, [bundle_path, *protected, *targets.values()]):
+            raise ValueError(f"Slider component would replace an input or another output: {target}")
+        if os.path.isdir(target) or (os.path.exists(target) and not overwrite):
             raise FileExistsError(f"Refusing to overwrite existing file: {target}")
-        comp_meta = {
-            "ss_v2": "False",
-            "ss_base_model_version": meta.get("ss_base_model_version", "anima"),
-            "ss_network_module": "networks.lora_anima",
-            "ss_slider_parent": os.path.basename(bundle_path),
-            "ss_slider_component": comp,
-        }
-        _atomic_save_safetensors(sd, target, comp_meta)
-        written[comp] = target
-    return written
+        targets[comp] = target
+    return targets
+
+
+def export_bundle_components(bundle_path: str, out_dir: str, overwrite: bool = False) -> Dict[str, str]:
+    """Validate all names first, then materialize only one component at a time."""
+    with safe_open(bundle_path, framework="pt", device="cpu") as f:
+        meta = f.metadata() or {}
+        by_comp = {}
+        for key in f.keys():
+            comp, rest = key.split(".", 1)
+            by_comp.setdefault(comp, {})[rest] = key
+        targets = _component_paths(bundle_path, out_dir, by_comp, overwrite)
+        for comp, target in targets.items():
+            comp_meta = {
+                "ss_v2": "False",
+                "ss_base_model_version": meta.get("ss_base_model_version", "anima"),
+                "ss_network_module": "networks.lora_anima",
+                "ss_slider_parent": os.path.basename(bundle_path),
+                "ss_slider_component": comp,
+            }
+            sd = {rest: f.get_tensor(key) for rest, key in by_comp[comp].items()}
+            _atomic_save_safetensors(sd, target, comp_meta)
+            del sd
+    return targets
+
+
+def _save_report(path, report):
+    if not path:
+        return
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=parent) as tmp:
+        staged = os.path.join(tmp, "report.json")
+        with open(staged, "w", encoding="utf-8") as handle:
+            json.dump(report, handle, ensure_ascii=False, indent=2)
+        os.replace(staged, path)
 
 
 def _atomic_save_safetensors(sd: Dict[str, torch.Tensor], out_path: str, metadata: Dict[str, str]) -> None:
@@ -409,17 +440,20 @@ def _load_module_dora(
     return ds, dm
 
 
-def _validate_export(lora_path, base_path, out_path, device, formula):
+def _validate_export(lora_path, base_path, out_path, device, formula, report_path, overwrite, clamp_quantile):
     if torch.device(device).type != "cpu":
         raise ValueError("routed-lokr export is CPU-only")
     if formula != "lycoris":
         raise ValueError("routed-lokr export requires formula='lycoris'")
-    output = os.path.normcase(os.path.realpath(out_path))
-    for source in (lora_path, base_path):
-        if output == os.path.normcase(os.path.realpath(source)) or (
-            os.path.exists(out_path) and os.path.exists(source) and os.path.samefile(out_path, source)
-        ):
-            raise ValueError("Output path must differ from input adapter and base paths")
+    if not 0.0 <= clamp_quantile <= 1.0:
+        raise ValueError("clamp_quantile must be between 0 and 1")
+    if _overlaps(out_path, (lora_path, base_path)):
+        raise ValueError("Output path must differ from input adapter and base paths")
+    if report_path and _overlaps(report_path, (lora_path, base_path, out_path)):
+        raise ValueError("The report path must differ from the adapter, base and exported weights")
+    for kind, target in (("output", out_path), ("report", report_path)):
+        if target and (os.path.isdir(target) or (os.path.exists(target) and not overwrite)):
+            raise FileExistsError(f"Refusing to overwrite existing {kind} file: {target}")
 
 
 def export_bake_point(
@@ -442,15 +476,11 @@ def export_bake_point(
     expert: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Bake any fractional/integer era position `pos` (or `shared_only`) into a standard single LoRA (or `.diff`)."""
-    _validate_export(lora_path, base_path, out_path, device, formula)
+    _validate_export(lora_path, base_path, out_path, device, formula, report_path, overwrite, clamp_quantile)
     if rank < 1:
         raise ValueError("rank must be positive")
     if expert is not None and shared_only:
         raise ValueError("expert and shared_only are mutually exclusive")
-    if os.path.exists(out_path) and not overwrite:
-        raise FileExistsError(f"Refusing to overwrite existing output file: {out_path}")
-    if os.path.abspath(out_path) == os.path.abspath(lora_path):
-        raise ValueError("Output path must differ from input adapter path")
 
     save_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "float": torch.float32}[save_precision]
     base_sha = sha256_file(base_path)
@@ -598,9 +628,7 @@ def export_bake_point(
     _atomic_save_safetensors(out_sd, out_path, metadata)
 
     full_report = {**summary, "per_module": module_reports}
-    if report_path:
-        with open(report_path, "w", encoding="utf-8") as rf:
-            json.dump(full_report, rf, ensure_ascii=False, indent=2)
+    _save_report(report_path, full_report)
     return full_report
 
 
@@ -642,13 +670,9 @@ def export_slider_bundle(
     export_components_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Convert a native `routed-lokr` file into an additive `*.slider.safetensors` bundle (`A` + `D_k = dW_k^eff - A`)."""
-    _validate_export(lora_path, base_path, out_path, device, formula)
+    _validate_export(lora_path, base_path, out_path, device, formula, report_path, overwrite, clamp_quantile)
     if any(int(r) < 1 for r in ranks) or any(r is not None and r < 1 for r in (anchor_rank, diff_rank)):
         raise ValueError("ranks must be positive")
-    if os.path.exists(out_path) and not overwrite:
-        raise FileExistsError(f"Refusing to overwrite existing output file: {out_path}")
-    if os.path.abspath(out_path) == os.path.abspath(lora_path):
-        raise ValueError("Output path must differ from input adapter path")
 
     save_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "float": torch.float32}[save_precision]
     sel_anchor_rank, sel_diff_rank = _select_bundle_ranks(ranks, anchor_rank, diff_rank)
@@ -686,6 +710,8 @@ def export_slider_bundle(
 
         bundle_sd: Dict[str, torch.Tensor] = {}
         comp_names = ["anchor"] + [f"diff_{k}" for k in range(num_experts) if k != anchor_idx]
+        if export_components_dir:
+            _component_paths(out_path, export_components_dir, comp_names, overwrite, (lora_path, base_path, report_path))
         comp_energies: Dict[str, List[float]] = {c: [] for c in comp_names}
         comp_rank_curves: Dict[str, Dict[int, List[float]]] = {
             c: {rk: [] for rk in cand_ranks} for c in comp_names
@@ -820,9 +846,7 @@ def export_slider_bundle(
         "exported_component_files": exported_files,
         "per_module": module_reports,
     }
-    if report_path:
-        with open(report_path, "w", encoding="utf-8") as rf:
-            json.dump(full_report, rf, ensure_ascii=False, indent=2)
+    _save_report(report_path, full_report)
     return full_report
 
 

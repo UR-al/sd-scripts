@@ -73,6 +73,8 @@ def audit(config_path, checkpoint=None, baseline_config=None):
         raise ValueError("anima-exp target selection changed; review the shape accounting")
 
     checkpoint = checkpoint or Path(config["pretrained_model_name_or_path"])
+    if not checkpoint.is_absolute() and not checkpoint.exists():
+        checkpoint = config_path.parent / checkpoint
     with checkpoint.open("rb") as handle:
         prefix = handle.read(8)
         header_size = struct.unpack("<Q", prefix)[0]
@@ -82,7 +84,7 @@ def audit(config_path, checkpoint=None, baseline_config=None):
     header = json.loads(header_bytes)
     blocks = {}
     for name, entry in header.items():
-        match = re.fullmatch(r"(?:net\.)?blocks\.(\d+)\.(.+)\.weight", name)
+        match = re.fullmatch(r"(?:net\.|model\.diffusion_model\.)?blocks\.(\d+)\.(.+)\.weight", name)
         if match:
             blocks.setdefault(int(match[1]), {})[match[2]] = entry["shape"]
     if not blocks or sorted(blocks) != list(range(len(blocks))):

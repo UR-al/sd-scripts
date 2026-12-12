@@ -49,7 +49,7 @@ sys.path.insert(0, ROOT)
 import torch  # noqa: E402
 from safetensors import safe_open  # noqa: E402
 
-from routed_lokr_export import _atomic_save_safetensors, build_base_weight_map, sha256_file  # noqa: E402
+from routed_lokr_export import _atomic_save_safetensors, _overlaps, build_base_weight_map, sha256_file  # noqa: E402
 
 FORMAT = "routed-lokr-native"
 ALGO = "routed-lokr"
@@ -172,7 +172,7 @@ def pack(sources: Sequence[Source], base_path: str, out_path: str, *, artist: st
          overwrite: bool = False, log=print) -> Dict[str, object]:
     out_abs = os.path.abspath(out_path)
     for src in [base_path, *(s.path for s in sources)]:
-        if os.path.normcase(os.path.realpath(src)) == os.path.normcase(os.path.realpath(out_abs)):
+        if _overlaps(out_abs, (src,)):
             raise ValueError("--out must differ from the base and the input files")
         if not os.path.isfile(src):
             raise FileNotFoundError(src)
@@ -191,6 +191,8 @@ def _pack_open(sources: Sequence[Source], handles: Sequence, base_path: str, out
         if str(meta.get("ss_lycoris_algo", "")).strip() == ALGO or FORMAT in str(meta.get("ss_saved_format", "")):
             raise ValueError(f"{src.path} is already a routed-lokr file")
     layouts = [module_layout(list(h.keys()), s.path) for h, s in zip(handles, sources)]
+    if not layouts or not all(layouts):
+        raise ValueError("Every input must contain at least one DoRA adapter module")
     for src, meta in zip(sources, metas):
         seen = _tag_frequency_has(meta, src.trigger)
         if seen is False:
