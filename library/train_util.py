@@ -10399,6 +10399,20 @@ class RateTracker:
 # Reference implementation: https://github.com/LuigiSigillo/LatentWaveletDiffusion
 
 
+class _HaarDWT(torch.nn.Module):
+    """DWTForward(J=1, wave='haar', mode='zero') for installs missing legacy pkg_resources."""
+
+    def forward(self, x):
+        h, w = x.shape[-2:]
+        if h % 2 or w % 2:
+            x = torch.nn.functional.pad(x, (0, w % 2, 0, h % 2))
+        left, right = x[..., ::2], x[..., 1::2]
+        low, high = left + right, left - right
+        lt, lb = low[..., ::2, :], low[..., 1::2, :]
+        ht, hb = high[..., ::2, :], high[..., 1::2, :]
+        return (lt + lb) * .5, [torch.stack((lt - lb, ht + hb, ht - hb), dim=2) * .5]
+
+
 def setup_wavelet_dwt(device: torch.device):
     """
     Initialize a Haar-based Discrete Wavelet Transform module for LWD.
@@ -10415,7 +10429,12 @@ def setup_wavelet_dwt(device: torch.device):
     """
     try:
         from pytorch_wavelets import DWTForward
-    except ImportError:
+    except ImportError as exc:
+        if exc.name == "pkg_resources":
+            # pytorch_wavelets imports DTCWT resource helpers even for the
+            # two-tap Haar transform, which does not need coefficient files.
+            logger.info("Using the PyTorch Haar transform (pkg_resources unavailable)")
+            return _HaarDWT().to(device).eval()
         raise ImportError(
             "pytorch-wavelets is required for LWD wavelet masking. "
             "Install it with: pip install pytorch-wavelets"
@@ -10456,18 +10475,10 @@ def compute_wavelet_attention_map(
     latent_f32 = latent.to(dtype=torch.float32)
 
     # Apply 2D Haar DWT: LL low-frequency, high[0] contains (LH, HL, HH)
-    # Each subband has shape (B, num_directions, C, H//2, W//2)
+    # DWTForward stores [B, C, 3, ceil(H/2), ceil(W/2)]. Sum the three
+    # directions and average over every latent channel (LWD Eq. 3).
     _LL, high = dwt(latent_f32)
-    LH = high[0][:, 0]  # (B, C, H//2, W//2)
-    HL = high[0][:, 1]  # (B, C, H//2, W//2)
-    HH = high[0][:, 2]  # (B, C, H//2, W//2)
-
-    # Compute per-location high-frequency energy, averaged across channels
-    # E(i,j) = (1/C) * sum_c [LH^2 + HL^2 + HH^2]  (Eq. 3 in paper)
-    LH_energy = LH.pow(2).mean(dim=1)  # (B, H//2, W//2)
-    HL_energy = HL.pow(2).mean(dim=1)  # (B, H//2, W//2)
-    HH_energy = HH.pow(2).mean(dim=1)  # (B, H//2, W//2)
-    HF_energy = LH_energy + HL_energy + HH_energy  # (B, H//2, W//2)
+    HF_energy = high[0].square().sum(dim=(1, 2)) / C
 
     # Upsample to original spatial resolution via bilinear interpolation
     attn_map_raw = torch.nn.functional.interpolate(

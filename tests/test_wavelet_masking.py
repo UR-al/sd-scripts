@@ -61,6 +61,31 @@ class TestSetupWaveletDwt:
 class TestComputeWaveletAttentionMap:
     """Tests for compute_wavelet_attention_map()."""
 
+    def test_detail_on_last_channel_is_not_discarded(self):
+        # DWTForward packs directions at dim=2, after *all* input channels.
+        details = torch.zeros(1, 8, 3, 4, 4)
+        details[0, -1, 0, 2, 2] = 3
+        details[0, -1, 2, 1, 1] = 1
+        expected = torch.nn.functional.interpolate(
+            details.square().sum(2).mean(1, keepdim=True), size=(8, 8), mode="bilinear", align_corners=False
+        ).squeeze(1)
+        expected = expected / expected.amax()
+        for bands in (details, details.flip(1)):
+            actual = compute_wavelet_attention_map(torch.zeros(1, 8, 8, 8), lambda x: (None, [bands]))
+            torch.testing.assert_close(actual, expected)
+
+    @pytest.mark.parametrize("size", [(12, 10), (11, 9), (8, 7)])
+    def test_haar_fallback_matches_pywavelets(self, size):
+        import pywt
+        from library.train_util import _HaarDWT
+        x = torch.arange(2 * 5 * size[0] * size[1]).reshape(2, 5, *size).float().sin()
+        ref_ll, ref_details = pywt.dwt2(x.numpy(), "haar", mode="zero")
+        ll, details = _HaarDWT()(x)
+        torch.testing.assert_close(ll, torch.from_numpy(ref_ll), atol=2e-6, rtol=1e-5)
+        assert details[0].shape[:3] == (2, 5, 3)
+        for actual, expected in zip(details[0].unbind(2), ref_details):
+            torch.testing.assert_close(actual, torch.from_numpy(expected), atol=2e-6, rtol=1e-5)
+
     def test_output_shape_matches_input_spatial(self, dwt_module):
         """Output should have shape (B, H, W) matching input spatial dims."""
         B, C, H, W = 2, 4, 16, 16
@@ -122,8 +147,9 @@ class TestComputeWaveletAttentionMap:
         """A latent with a sharp edge should show high energy at the edge location."""
         B, C, H, W = 1, 4, 32, 32
         latent = torch.zeros(B, C, H, W)
-        # Create a sharp vertical edge in the middle
-        latent[:, :, :, W // 2:] = 10.0
+        # A decimated Haar coefficient compares adjacent pairs. Put the edge
+        # inside a pair. At column 16 every pair would contain equal values.
+        latent[:, :, :, W // 2 + 1:] = 10.0
         attn_map = compute_wavelet_attention_map(latent, dwt_module)
         # Energy should be concentrated near the edge, not at the far left
         center_energy = attn_map[0, :, W // 4].mean()
