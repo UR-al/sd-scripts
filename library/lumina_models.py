@@ -39,10 +39,10 @@ try:
     from flash_attn.bert_padding import index_first_axis, pad_input, unpad_input  # noqa
 except ImportError:
     # flash_attn may not be available but it is not required
-    pass
+    flash_attn_varlen_func = None
 
 # Verify flash_attn GPU compatibility: requires Ampere (sm_80) or newer.
-if "flash_attn_varlen_func" in dir():
+if flash_attn_varlen_func is not None:
     try:
         if torch.cuda.is_available():
             _capability = torch.cuda.get_device_capability()
@@ -53,8 +53,11 @@ if "flash_attn_varlen_func" in dir():
                     "Disabling flash_attn for lumina models."
                 )
                 flash_attn_varlen_func = None
+        else:
+            flash_attn_varlen_func = None
     except Exception:
         _logger.debug("Could not determine GPU capability for flash_attn compatibility check")
+        flash_attn_varlen_func = None
 
 try:
     from sageattention import sageattn

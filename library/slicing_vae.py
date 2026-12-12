@@ -23,9 +23,10 @@ import torch.nn as nn
 
 from diffusers.configuration_utils import ConfigMixin, register_to_config
 from diffusers.models.modeling_utils import ModelMixin
-from diffusers.models.unet_2d_blocks import UNetMidBlock2D, get_down_block, get_up_block
-from diffusers.models.vae import DecoderOutput, DiagonalGaussianDistribution
-from diffusers.models.autoencoder_kl import AutoencoderKLOutput
+from diffusers.models.unets.unet_2d_blocks import UNetMidBlock2D, get_down_block, get_up_block
+from diffusers.models.autoencoders.vae import DecoderOutput, DiagonalGaussianDistribution
+from diffusers.models.modeling_outputs import AutoencoderKLOutput
+from diffusers.utils import is_xformers_available
 from .utils import setup_logging
 setup_logging()
 import logging
@@ -228,7 +229,8 @@ class SlicingEncoder(nn.Module):
             resnet_groups=norm_num_groups,
             temb_channels=None,
         )
-        self.mid_block.attentions[0].set_use_memory_efficient_attention_xformers(True)  # とりあえずDiffusersのxformersを使う
+        if torch.cuda.is_available() and is_xformers_available():
+            self.mid_block.attentions[0].set_use_memory_efficient_attention_xformers(True)
 
         # out
         self.conv_norm_out = nn.GroupNorm(num_channels=block_out_channels[-1], num_groups=norm_num_groups, eps=1e-6)
@@ -388,7 +390,8 @@ class SlicingDecoder(nn.Module):
             resnet_groups=norm_num_groups,
             temb_channels=None,
         )
-        self.mid_block.attentions[0].set_use_memory_efficient_attention_xformers(True)  # とりあえずDiffusersのxformersを使う
+        if torch.cuda.is_available() and is_xformers_available():
+            self.mid_block.attentions[0].set_use_memory_efficient_attention_xformers(True)
 
         # up
         reversed_block_out_channels = list(reversed(block_out_channels))

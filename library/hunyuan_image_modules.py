@@ -712,7 +712,7 @@ class MMDoubleStreamBlock(nn.Module):
         if self.gradient_checkpointing and self.training:
             forward_fn = self._forward
             if self.cpu_offload_checkpointing:
-                forward_fn = custom_offloading_utils.cpu_offload_wrapper(forward_fn, self.img_attn_qkv.weight.device)
+                forward_fn = custom_offloading_utils.create_cpu_offloading_wrapper(forward_fn, self.img_attn_qkv.weight.device)
 
             return torch.utils.checkpoint.checkpoint(forward_fn, img, txt, vec, freqs_cis, attn_params, use_reentrant=False)
         else:

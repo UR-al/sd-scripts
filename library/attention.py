@@ -37,11 +37,14 @@ if flash_attn is not None:
                     "Disabling flash_attn and falling back to other attention implementations."
                 )
                 flash_attn = None
-                flash_attn_varlen_func = None
-                _flash_attn_forward = None
-                flash_attn_func = None
+        else:
+            flash_attn = None
     except Exception:
         _logger.debug("Could not determine GPU capability for flash_attn compatibility check")
+        flash_attn = None
+
+if flash_attn is None:
+    flash_attn_varlen_func = _flash_attn_forward = flash_attn_func = _wrapped_flash_attn_backward = None
 
 
 def is_flash_attn_supported() -> bool:
