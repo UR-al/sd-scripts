@@ -2282,7 +2282,9 @@ def main(args):
     # tokenizerを読み込む
     logger.info("loading tokenizer")
     if use_stable_diffusion_format:
-        tokenizer = train_util.load_tokenizer(args)
+        from library.strategy_sd import SdTokenizeStrategy
+
+        tokenizer = SdTokenizeStrategy(args.v2, None, args.tokenizer_cache_dir).tokenizer
 
     # schedulerを用意する
     sched_init_args = {}
@@ -3097,7 +3099,7 @@ def main(args):
             # save image
             highres_prefix = ("0" if highres_1st else "1") if highres_fix else ""
             ts_str = time.strftime("%Y%m%d%H%M%S", time.localtime())
-            for i, (image, prompt, negative_prompts, seed, clip_prompt, raw_prompt) in enumerate(
+            for i, (image, prompt, negative_prompt, seed, clip_prompt, raw_prompt) in enumerate(
                 zip(images, prompts, negative_prompts, seeds, clip_prompts, raw_prompts)
             ):
                 if highres_fix:

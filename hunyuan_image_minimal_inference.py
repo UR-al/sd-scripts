@@ -1,4 +1,6 @@
 import argparse
+import tempfile
+from pathlib import Path
 import datetime
 import gc
 from importlib.util import find_spec
@@ -23,6 +25,7 @@ from library import hunyuan_image_vae
 from library.hunyuan_image_vae import HunyuanVAE2D
 from library.device_utils import clean_memory_on_device, synchronize_device
 from library.safetensors_utils import mem_eff_save_file
+from library.lora_utils import filter_lora_state_dict
 from networks import lora_hunyuan_image
 
 
@@ -50,12 +53,12 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument("--dit", type=str, default=None, help="DiT directory or path")
     parser.add_argument("--vae", type=str, default=None, help="VAE directory or path")
-    parser.add_argument("--text_encoder", type=str, required=True, help="Text Encoder 1 (Qwen2.5-VL) directory or path")
+    parser.add_argument("--text_encoder", type=str, help="Text Encoder 1 (Qwen2.5-VL) directory or path")
     parser.add_argument("--byt5", type=str, default=None, help="ByT5 Text Encoder 2 directory or path")
 
     # LoRA
     parser.add_argument("--lora_weight", type=str, nargs="*", required=False, default=None, help="LoRA weight path")
-    parser.add_argument("--lora_multiplier", type=float, nargs="*", default=1.0, help="LoRA multiplier")
+    parser.add_argument("--lora_multiplier", type=float, nargs="*", default=None, help="LoRA multiplier")
     parser.add_argument("--include_patterns", type=str, nargs="*", default=None, help="LoRA module include patterns")
     parser.add_argument("--exclude_patterns", type=str, nargs="*", default=None, help="LoRA module exclude patterns")
     parser.add_argument(
@@ -97,7 +100,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--negative_prompt", type=str, default="", help="negative prompt for generation, default is empty string")
     parser.add_argument("--image_size", type=int, nargs=2, default=[2048, 2048], help="image size, height and width")
     parser.add_argument("--infer_steps", type=int, default=50, help="number of inference steps, default is 50")
-    parser.add_argument("--save_path", type=str, required=True, help="path to save generated video")
+    parser.add_argument("--save_path", type=str, help="output directory for images or latents")
     parser.add_argument("--seed", type=int, default=None, help="Seed for evaluation.")
 
     # Flow Matching
@@ -153,9 +156,22 @@ def parse_args() -> argparse.Namespace:
     if args.from_file and args.interactive:
         raise ValueError("Cannot use both --from_file and --interactive at the same time")
 
-    if args.latent_path is None or len(args.latent_path) == 0:
-        if args.prompt is None and not args.from_file and not args.interactive:
-            raise ValueError("Either --prompt, --from_file or --interactive must be specified")
+    if args.save_merged_model:
+        if not args.dit or not args.lora_weight:
+            raise ValueError("--save_merged_model requires --dit and --lora_weight")
+        target = Path(args.save_merged_model).resolve()
+        for source in [args.dit, *args.lora_weight]:
+            path = Path(source).resolve()
+            if target == path or (target.exists() and path.exists() and target.samefile(path)):
+                raise ValueError("Merged output cannot replace an input model or adapter")
+    else:
+        if not args.save_path:
+            raise ValueError("--save_path is required for inference")
+        if not args.latent_path:
+            if not args.text_encoder:
+                raise ValueError("--text_encoder is required for inference")
+            if args.prompt is None and not args.from_file and not args.interactive:
+                raise ValueError("Either --prompt, --from_file or --interactive must be specified")
 
     if args.lycoris and not lycoris_available:
         raise ValueError("install lycoris: https://github.com/KohakuBlueleaf/LyCORIS")
@@ -260,6 +276,26 @@ def check_inputs(args: argparse.Namespace) -> Tuple[int, int]:
 # region Model
 
 
+def _filtered_weights(weights, index, include, exclude):
+    return filter_lora_state_dict(
+        weights, include[index] if include and index < len(include) else None,
+        exclude[index] if exclude and index < len(exclude) else None,
+    )
+
+
+def _save_merged(model, filename):
+    target = Path(filename)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".safetensors", delete=False) as temp:
+        path = Path(temp.name)
+    try:
+        mem_eff_save_file(model.state_dict(), str(path))
+        os.replace(path, target)
+    finally:
+        path.unlink(missing_ok=True)
+    logger.info(f"Saved merged model to {target}")
+
+
 def load_dit_model(
     args: argparse.Namespace, device: torch.device, dit_weight_dtype: Optional[torch.dtype] = None
 ) -> hunyuan_image_models.HYImageDiffusionTransformer:
@@ -282,17 +318,17 @@ def load_dit_model(
     # load LoRA weights
     if not args.lycoris and args.lora_weight is not None and len(args.lora_weight) > 0:
         lora_weights_list = []
-        for lora_weight in args.lora_weight:
+        for i, lora_weight in enumerate(args.lora_weight):
             logger.info(f"Loading LoRA weight from: {lora_weight}")
             lora_sd = load_file(lora_weight)  # load on CPU, dtype is as is
-            # lora_sd = filter_lora_state_dict(lora_sd, args.include_patterns, args.exclude_patterns)
-            lora_weights_list.append(lora_sd)
+            lora_weights_list.append(_filtered_weights(lora_sd, i, args.include_patterns, args.exclude_patterns))
     else:
         lora_weights_list = None
 
-    loading_weight_dtype = dit_weight_dtype
+    # Scale FP8 only after LyCORIS has merged into the full precision DiT.
+    loading_weight_dtype = dit_weight_dtype or torch.bfloat16
     if args.fp8_scaled and not args.lycoris:
-        loading_weight_dtype = None  # we will load weights as-is and then optimize to fp8
+        loading_weight_dtype = None
 
     model = hunyuan_image_models.load_hunyuan_image_model(
         device,
@@ -309,7 +345,8 @@ def load_dit_model(
     # merge LoRA weights
     if args.lycoris:
         if args.lora_weight is not None and len(args.lora_weight) > 0:
-            merge_lora_weights(lora_hunyuan_image, model, args, device)
+            merge_lora_weights(lora_hunyuan_image, model, args.lora_weight, args.lora_multiplier,
+                               args.include_patterns, args.exclude_patterns, device, lycoris=True)
 
         if args.fp8_scaled:
             # load state dict as-is and optimize to fp8
@@ -322,8 +359,8 @@ def load_dit_model(
             info = model.load_state_dict(state_dict, strict=True, assign=True)
             logger.info(f"Loaded FP8 optimized weights: {info}")
 
-    # if we only want to save the model, we can skip the rest
     if args.save_merged_model:
+        _save_merged(model, args.save_merged_model)
         return None
 
     if not args.fp8_scaled:
@@ -411,27 +448,7 @@ def merge_lora_weights(
         if converter is not None:
             weights_sd = converter(weights_sd)
 
-        # apply include/exclude patterns
-        original_key_count = len(weights_sd.keys())
-        if include_patterns is not None and len(include_patterns) > i:
-            include_pattern = include_patterns[i]
-            regex_include = re.compile(include_pattern)
-            weights_sd = {k: v for k, v in weights_sd.items() if regex_include.search(k)}
-            logger.info(f"Filtered keys with include pattern {include_pattern}: {original_key_count} -> {len(weights_sd.keys())}")
-        if exclude_patterns is not None and len(exclude_patterns) > i:
-            original_key_count_ex = len(weights_sd.keys())
-            exclude_pattern = exclude_patterns[i]
-            regex_exclude = re.compile(exclude_pattern)
-            weights_sd = {k: v for k, v in weights_sd.items() if not regex_exclude.search(k)}
-            logger.info(
-                f"Filtered keys with exclude pattern {exclude_pattern}: {original_key_count_ex} -> {len(weights_sd.keys())}"
-            )
-        if len(weights_sd) != original_key_count:
-            remaining_keys = list(set([k.split(".", 1)[0] for k in weights_sd.keys()]))
-            remaining_keys.sort()
-            logger.info(f"Remaining LoRA modules after filtering: {remaining_keys}")
-            if len(weights_sd) == 0:
-                logger.warning("No keys left after filtering.")
+        weights_sd = _filtered_weights(weights_sd, i, include_patterns, exclude_patterns)
 
         if lycoris:
             lycoris_net, _ = create_network_from_weights(
@@ -453,9 +470,7 @@ def merge_lora_weights(
 
     # save model here before casting to dit_weight_dtype
     if save_merged_model:
-        logger.info(f"Saving merged model to {save_merged_model}")
-        mem_eff_save_file(model.state_dict(), save_merged_model)  # save_file needs a lot of memory
-        logger.info("Merged model saved")
+        _save_merged(model, save_merged_model)
 
 
 # endregion
@@ -1180,6 +1195,11 @@ def main():
     logger.info(f"Using device: {device}")
     args.device = device
 
+    if args.save_merged_model:
+        settings = get_generation_settings(args)
+        load_dit_model(args, device, settings.dit_weight_dtype)
+        return
+
     if latents_mode:
         # Original latent decode mode
         original_base_names = []
@@ -1250,9 +1270,6 @@ def main():
         # For single mode, precomputed data is None, shared_models is None.
         # generate will load all necessary models (Text Encoders, DiT).
         latent = generate(args, gen_settings)
-        # print(f"Generated latent shape: {latent.shape}")
-        # if args.save_merged_model:
-        #     return
 
         clean_memory_on_device(device)
 
