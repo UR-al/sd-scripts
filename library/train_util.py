@@ -42,7 +42,7 @@ from packaging.version import Version
 import torch
 from torch.optim.lr_scheduler import CosineAnnealingLR
 from library.device_utils import init_ipex, clean_memory_on_device
-from library.cache_utils import CACHE_DTYPE_CHOICES, load_npz, save_npz
+from library.cache_utils import CACHE_DTYPE_CHOICES, NPZ_COMPRESSION_CHOICES, configure_npz_compression, load_npz, save_npz
 from library.strategy_base import caption_for_cache
 from library.strategy_base import (
     LatentsCachingStrategy,
@@ -4460,37 +4460,21 @@ class DatasetGroup(torch.utils.data.ConcatDataset):
 
 
 def is_disk_cached_latents_is_expected(reso, npz_path: str, flip_aug: bool, alpha_mask: bool):
-    expected_latents_size = (reso[1] // 8, reso[0] // 8)  # bucket_resoはWxHなので注意
+    """Validate legacy single-resolution NPZ and the current SD/SDXL cache layout."""
+    from library.strategy_sd import SdSdxlLatentsCachingStrategy
 
-    if not os.path.exists(npz_path):
+    strategy = SdSdxlLatentsCachingStrategy(True, True, 1, False)
+    if not strategy.is_disk_cached_latents_expected(reso, npz_path, flip_aug, alpha_mask):
         return False
-
-    try:
-        npz = load_npz(npz_path)
-        if "latents" not in npz or "original_size" not in npz or "crop_ltrb" not in npz:  # old ver?
-            return False
-        if npz["latents"].shape[1:3] != expected_latents_size:
-            return False
-
-        if flip_aug:
-            if "latents_flipped" not in npz:
-                return False
-            if npz["latents_flipped"].shape[1:3] != expected_latents_size:
-                return False
-
-        if alpha_mask:
-            if "alpha_mask" not in npz:
-                return False
-            if (npz["alpha_mask"].shape[1], npz["alpha_mask"].shape[0]) != reso:  # HxW => WxH != reso
-                return False
-        else:
-            if "alpha_mask" in npz:
-                return False
-    except Exception as e:
-        logger.error(f"Error loading file: {npz_path}")
-        raise e
-
-    return True
+    latent, _, _, flipped, mask, _ = strategy.load_latents_from_disk(npz_path, reso)
+    expected = (reso[1] // 8, reso[0] // 8)
+    if latent is None or latent.shape[-2:] != expected:
+        return False
+    if flip_aug and (flipped is None or flipped.shape[-2:] != expected):
+        return False
+    if alpha_mask:
+        return mask is not None and mask.shape == (reso[1], reso[0])
+    return mask is None
 
 
 # 戻り値は、latents_tensor, (original_size width, original_size height), (crop left, crop top)
@@ -4812,7 +4796,7 @@ def load_images_and_masks_for_caching(
                 alpha_mask = alpha_mask.astype(np.float32) / 255.0
                 alpha_mask = torch.FloatTensor(alpha_mask)  # [H,W]
             else:
-                alpha_mask = torch.ones_like(image[:, :, 0], dtype=torch.float32)  # [H,W]
+                alpha_mask = torch.ones(image.shape[:2], dtype=torch.float32)  # RGB has no alpha channel
         else:
             alpha_mask = None
         alpha_masks.append(alpha_mask)
@@ -4948,66 +4932,21 @@ def cache_batch_latents(
         latents_flipped is also set if flip_aug is True
     latents_original_size and latents_crop_ltrb are also set
     """
-    images = []
-    alpha_masks: List[np.ndarray] = []
-    for info in image_infos:
-        image = load_image(info.absolute_path, use_alpha_mask) if info.image is None else np.array(info.image, np.uint8)
-        # TODO 画像のメタデータが壊れていて、メタデータから割り当てたbucketと実際の画像サイズが一致しない場合があるのでチェック追加要
-        image, original_size, crop_ltrb = trim_and_resize_if_required(
-            random_crop, image, info.bucket_reso, info.resized_size, resize_interpolation=info.resize_interpolation, random_crop_padding_percent=random_crop_padding_percent
-        )
+    from library.strategy_sd import SdSdxlLatentsCachingStrategy
 
-        info.latents_original_size = original_size
-        info.latents_crop_ltrb = crop_ltrb
+    # Share the writer, source fingerprint and resolution keys with the training loader.
+    strategy = SdSdxlLatentsCachingStrategy(True, cache_to_disk, len(image_infos), False)
 
-        if use_alpha_mask:
-            if image.shape[2] == 4:
-                alpha_mask = image[:, :, 3]  # [H,W]
-                alpha_mask = alpha_mask.astype(np.float32) / 255.0
-                alpha_mask = torch.FloatTensor(alpha_mask)  # [H,W]
-            else:
-                alpha_mask = torch.ones_like(image[:, :, 0], dtype=torch.float32)  # [H,W]
-        else:
-            alpha_mask = None
-        alpha_masks.append(alpha_mask)
+    def encode(images):
+        values = vae.encode(images).latent_dist.sample().to("cpu")
+        if not torch.isfinite(values).all():
+            raise RuntimeError(f"Non-finite latents in batch starting with {image_infos[0].absolute_path}")
+        return values
 
-        image = image[:, :, :3]  # remove alpha channel if exists
-        image = IMAGE_TRANSFORMS(image)
-        images.append(image)
-
-    img_tensors = torch.stack(images, dim=0)
-    img_tensors = img_tensors.to(device=vae.device, dtype=vae.dtype)
-
-    with torch.no_grad():
-        latents = vae.encode(img_tensors).latent_dist.sample().to("cpu")
-
-    if flip_aug:
-        img_tensors = torch.flip(img_tensors, dims=[3])
-        with torch.no_grad():
-            flipped_latents = vae.encode(img_tensors).latent_dist.sample().to("cpu")
-    else:
-        flipped_latents = [None] * len(latents)
-
-    for info, latent, flipped_latent, alpha_mask in zip(image_infos, latents, flipped_latents, alpha_masks):
-        # check NaN
-        if torch.isnan(latents).any() or (flipped_latent is not None and torch.isnan(flipped_latent).any()):
-            raise RuntimeError(f"NaN detected in latents: {info.absolute_path}")
-
-        if cache_to_disk:
-            # save_latents_to_disk(
-            #     info.latents_npz,
-            #     latent,
-            #     info.latents_original_size,
-            #     info.latents_crop_ltrb,
-            #     flipped_latent,
-            #     alpha_mask,
-            # )
-            pass
-        else:
-            info.latents = latent
-            if flip_aug:
-                info.latents_flipped = flipped_latent
-            info.alpha_mask = alpha_mask
+    strategy._default_cache_batch_latents(
+        encode, vae.device, vae.dtype, image_infos, flip_aug, use_alpha_mask, random_crop, multi_resolution=True,
+        random_crop_padding_percent=random_crop_padding_percent,
+    )
 
     if not HIGH_VRAM:
         clean_memory_on_device(vae.device)
@@ -6729,6 +6668,11 @@ def add_dataset_arguments(
         help="cache latents to disk to reduce VRAM usage (augmentations must be disabled) / VRAM削減のためにlatentをディスクにcacheする（augmentationは使用不可）",
     )
     parser.add_argument(
+        "--cache_npz_compression", choices=NPZ_COMPRESSION_CHOICES, default="auto",
+        help="New NPZ caches only. auto keeps model defaults, store skips compression for faster CPU reads/writes "
+             "at the cost of disk space, deflate compresses even normally uncompressed caches.",
+    )
+    parser.add_argument(
         "--cache_latents_dtype",
         type=str,
         choices=CACHE_DTYPE_CHOICES,
@@ -7812,6 +7756,7 @@ def get_scheduler_fix(args, optimizer: Optimizer, num_processes: int):
 
 
 def prepare_dataset_args(args: argparse.Namespace, support_metadata: bool):
+    configure_npz_compression(getattr(args, "cache_npz_compression", "auto"))
     # backward compatibility
     if args.caption_extention is not None:
         args.caption_extension = args.caption_extention
@@ -10060,8 +10005,9 @@ def prepare_optimizer(args, network, accelerator):
 
 
 class ImageLoadingDataset(torch.utils.data.Dataset):
-    def __init__(self, image_paths):
+    def __init__(self, image_paths, alpha=None):
         self.images = image_paths
+        self.alpha = alpha
 
     def __len__(self):
         return len(self.images)
@@ -10070,7 +10016,11 @@ class ImageLoadingDataset(torch.utils.data.Dataset):
         img_path = self.images[idx]
 
         try:
-            image = to_srgb(Image.open(img_path))
+            if self.alpha is None:
+                with Image.open(img_path) as source:
+                    image = to_srgb(source)
+            else:
+                image = Image.fromarray(load_image(img_path, self.alpha))
             # convert to tensor temporarily so dataloader will accept it
             tensor_pil = transforms.functional.pil_to_tensor(image)
         except Exception as e:

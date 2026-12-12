@@ -7,6 +7,8 @@ therefore stored as their uint16 bit representation with per-entry metadata.
 """
 
 import json
+import os
+import tempfile
 from typing import Any, Dict, Mapping, Tuple
 
 import numpy as np
@@ -15,6 +17,16 @@ import torch
 
 CACHE_DTYPE_CHOICES = ("auto", "fp16", "bf16", "fp32")
 CACHE_DTYPE_METADATA_KEY = "__cache_dtypes__"
+NPZ_COMPRESSION_CHOICES = ("auto", "store", "deflate")
+_npz_compression = "auto"
+
+
+def configure_npz_compression(policy="auto"):
+    """Set the policy for this trainer process, including its cache-writing threads."""
+    if policy not in NPZ_COMPRESSION_CHOICES:
+        raise ValueError(f"--cache_npz_compression must be one of {NPZ_COMPRESSION_CHOICES}")
+    global _npz_compression
+    _npz_compression = policy
 
 
 def normalize_cache_dtype(cache_dtype: str) -> str:
@@ -104,10 +116,26 @@ def save_npz(path: str, arrays: Mapping[str, Any], cache_dtype: str = "auto", co
 
     if dtype_metadata:
         encoded[CACHE_DTYPE_METADATA_KEY] = np.array(json.dumps(dtype_metadata, sort_keys=True))
-    if compress:
-        np.savez_compressed(path, **encoded)
-    else:
-        np.savez(path, **encoded)
+    if _npz_compression != "auto":
+        compress = _npz_compression == "deflate"
+    save = np.savez_compressed if compress else np.savez
+    if hasattr(path, "write"):
+        save(path, **encoded)
+        return
+
+    # Publish only a closed ZIP. Readers must never observe a truncated file after cancellation or disk-full.
+    target = os.fsdecode(path)
+    if not target.endswith(".npz"):
+        target += ".npz"  # match numpy.savez
+    temp = tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(target)), prefix=".npz-", suffix=".tmp",
+                                       delete=False)
+    try:
+        with temp:
+            save(temp, **encoded)
+        os.replace(temp.name, target)
+    finally:
+        if os.path.exists(temp.name):
+            os.unlink(temp.name)
 
 
 def _decode_bf16(array: np.ndarray) -> np.ndarray:

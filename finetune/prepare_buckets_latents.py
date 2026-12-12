@@ -18,7 +18,6 @@ from torchvision import transforms
 
 import library.model_util as model_util
 import library.train_util as train_util
-from library.image_utils import to_srgb
 from library.utils import setup_logging
 
 setup_logging()
@@ -118,7 +117,7 @@ def main(args):
 
     # 読み込みの高速化のためにDataLoaderを使うオプション
     if args.max_data_loader_n_workers is not None:
-        dataset = train_util.ImageLoadingDataset(image_paths)
+        dataset = train_util.ImageLoadingDataset(image_paths, alpha=args.alpha_mask)
         data = torch.utils.data.DataLoader(
             dataset,
             batch_size=1,
@@ -132,7 +131,7 @@ def main(args):
 
     bucket_counts = {}
     for data_entry in tqdm(data, smoothing=0.0):
-        if data_entry[0] is None:
+        if not data_entry or data_entry[0] is None:
             continue
 
         img_tensor, image_path = data_entry[0]
@@ -140,8 +139,7 @@ def main(args):
             image = transforms.functional.to_pil_image(img_tensor)
         else:
             try:
-                image = Image.open(image_path)
-                image = to_srgb(image)
+                image = Image.fromarray(train_util.load_image(image_path, args.alpha_mask))
             except Exception as e:
                 logger.error(f"Could not load image path / 画像を読み込めません: {image_path}, error: {e}")
                 continue
@@ -175,11 +173,11 @@ def main(args):
         # 既に存在するファイルがあればshape等を確認して同じならskipする
         npz_file_name = get_npz_filename(args.train_data_dir, image_key, args.full_path, args.recursive)
         if args.skip_existing:
-            if train_util.is_disk_cached_latents_is_expected(reso, npz_file_name, args.flip_aug):
+            if train_util.is_disk_cached_latents_is_expected(reso, npz_file_name, args.flip_aug, args.alpha_mask):
                 continue
 
         # バッチへ追加
-        image_info = train_util.ImageInfo(image_key, 1, "", False, image_path)
+        image_info = train_util.ImageInfo(image_key, 1, "", False, False, image_path)
         image_info.latents_npz = npz_file_name
         image_info.bucket_reso = reso
         image_info.resized_size = resized_size
@@ -198,13 +196,22 @@ def main(args):
         if count > 0:
             logger.info(f"bucket {i} {reso}: {count}")
     img_ar_errors = np.array(img_ar_errors)
-    logger.info(f"mean ar error: {np.mean(img_ar_errors)}")
+    if img_ar_errors.size:
+        logger.info(f"mean ar error: {np.mean(img_ar_errors)}")
 
     # metadataを書き出して終わり
     logger.info(f"writing metadata: {args.out_json}")
     with open(args.out_json, "wt", encoding="utf-8") as f:
         json.dump(metadata, f, indent=2)
     logger.info("done!")
+
+
+def _mask_flag(text):
+    if text.lower() in ("1", "true", "yes", "on"):
+        return True
+    if text.lower() in ("", "0", "false", "no", "off"):
+        return False
+    raise argparse.ArgumentTypeError("--alpha_mask expects a boolean")
 
 
 def setup_parser() -> argparse.ArgumentParser:
@@ -266,8 +273,7 @@ def setup_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--alpha_mask",
-        type=str,
-        default="",
+        nargs="?", type=_mask_flag, const=True, default=False,
         help="save alpha mask for images for loss calculation / 損失計算用に画像のアルファマスクを保存する",
     )
     parser.add_argument(
