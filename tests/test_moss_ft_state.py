@@ -535,6 +535,7 @@ def test_changed_steps_per_epoch_and_ga_are_warned(tmp_path, caplog):
 CUSTOM_RESTARTS = "LoraEasyCustomOptimizer.CosineAnnealingWarmRestarts.CosineAnnealingWarmRestarts"
 NON_PHASE_SCHEDULERS = {  # moss_train.py without --moss_ft_lr_phases: any get_scheduler_fix scheduler (design 4.5)
     "cosine_warmup": dict(lr_scheduler="cosine", lr_warmup_steps=2),
+    "cosine_zero_warmup": dict(lr_scheduler="cosine", lr_warmup_steps=4, zero_lr_warmup=True),
     "linear": dict(lr_scheduler="linear"),
     "constant_with_warmup": dict(lr_scheduler="constant_with_warmup", lr_warmup_steps=4),
     "exponential": dict(lr_scheduler_type="ExponentialLR", lr_scheduler_args=["gamma=0.5"]),  # recursive: reads lr
@@ -542,6 +543,35 @@ NON_PHASE_SCHEDULERS = {  # moss_train.py without --moss_ft_lr_phases: any get_s
                             lr_scheduler_args=["first_cycle_max_steps=4", "warmup_steps=1", "gamma=0.9",
                                                "min_lr=1e-6"]),
 }
+
+
+@pytest.mark.parametrize("saved_zero", [False, True])
+def test_change_zero_lr_wrapper_needs_a_new_schedule(tmp_path, saved_zero):
+    base_path, _ = M.write_base(tmp_path)
+
+    def run(zero, restart=False):
+        args = _args(moss_ft_lr_phases=None, max_train_steps=8, lr_scheduler="cosine", lr_warmup_steps=4,
+                     zero_lr_warmup=zero, moss_ft_resume_new_lr_schedule=restart)
+        return Run(base_path, args)
+
+    original = run(saved_zero)
+    try:
+        original.windows(2)
+        path = original.save(str(tmp_path / "states"), "saved")
+    finally:
+        original.close()
+    for restart in (False, True):
+        resumed = run(not saved_zero, restart)
+        try:
+            if restart:
+                resumed.load(path)
+                assert resumed.global_step == 2
+                assert resumed.scheduler.last_epoch == 0
+            else:
+                with pytest.raises(ft_state.StateError, match="moss_ft_resume_new_lr_schedule"):
+                    resumed.load(path)
+        finally:
+            resumed.close()
 
 
 @pytest.mark.parametrize("override", [False, True])

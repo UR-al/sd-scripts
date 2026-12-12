@@ -7499,28 +7499,62 @@ class ZeroLRWarmupScheduler(torch.optim.lr_scheduler._LRScheduler):
     def __init__(self, optimizer: Optimizer, inner_scheduler, warmup_steps: int, last_epoch: int = -1):
         self.inner_scheduler = inner_scheduler
         self.warmup_steps = warmup_steps
+        # A recurrence such as ExponentialLR reads the previous LR from
+        # param_groups. Keep the unmasked rates while the optimizer sees zero.
+        self._unmasked_lrs = self._copy_rates(optimizer) if warmup_steps > 0 else None
         # Guard: prevent parent __init__ from prematurely stepping inner scheduler
         self._initializing = True
         super().__init__(optimizer, last_epoch=last_epoch)
         self._initializing = False
         # Undo parent's init step for correct warmup step count
         self._step_count = 0
-        if self.warmup_steps > 0:
-            for group in self.optimizer.param_groups:
-                group["lr"] = 0.0
-            self._last_lr = [0.0 for _ in self.optimizer.param_groups]
+
+    @staticmethod
+    def _copy_rates(optimizer):
+        return [lr.detach().clone() if isinstance(lr, torch.Tensor) else lr
+                for lr in (group["lr"] for group in optimizer.param_groups)]
 
     def get_lr(self):
         """Return 0 during warmup, otherwise delegate to inner scheduler's last LR."""
-        if self.warmup_steps > 0 and self._step_count <= self.warmup_steps:
+        # last_epoch counts actual scheduler updates. Accelerate can increment
+        # _step_count on accumulation microbatches without taking an update.
+        if self.last_epoch < self.warmup_steps:
             return [0.0 for _ in self.optimizer.param_groups]
         return self.inner_scheduler.get_last_lr()
 
     def step(self, epoch=None):
         """Step inner scheduler, then apply LR via parent (zero during warmup)."""
         if not getattr(self, '_initializing', False):
-            self.inner_scheduler.step(epoch)
+            if self._unmasked_lrs is not None:
+                for group, lr in zip(self.optimizer.param_groups, self._unmasked_lrs):
+                    if isinstance(group["lr"], torch.Tensor):
+                        group["lr"].fill_(lr)
+                    else:
+                        group["lr"] = lr
+            if epoch is None:
+                self.inner_scheduler.step()
+            else:
+                self.inner_scheduler.step(epoch)
+            next_step = self.last_epoch + 1 if epoch is None else epoch
+            self._unmasked_lrs = self._copy_rates(self.optimizer) if next_step < self.warmup_steps else None
         super().step(epoch)
+
+    def state_dict(self):
+        state = super().state_dict()
+        # Never serialize the scheduler object (it owns the optimizer, its
+        # parameters and potentially unpicklable LambdaLR functions).
+        state["inner_scheduler"] = self.inner_scheduler.state_dict()
+        return state
+
+    def load_state_dict(self, state_dict):
+        state = dict(state_dict)
+        inner = state.pop("inner_scheduler")
+        if not isinstance(inner, dict):  # legacy states stored the object
+            inner = inner.state_dict()
+        self.inner_scheduler.load_state_dict(inner)
+        super().load_state_dict(state)
+        if "_unmasked_lrs" not in state:
+            self._unmasked_lrs = list(self.inner_scheduler.get_last_lr()) if self.last_epoch < self.warmup_steps else None
 
     def get_last_lr(self):
         """Return the last computed LR values."""

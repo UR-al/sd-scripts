@@ -236,8 +236,6 @@ REFUSALS = [
     ("resume_missing", {"resume": "Z:/no/such/state"}, "resume"),
     ("resume_from_huggingface", {"resume": "user/repo/state", "resume_from_huggingface": True}, "huggingface"),
     ("adafactor_lr_scheduler", {"lr_scheduler": "adafactor:1e-6"}, "adafactor"),
-    # review fix: ZeroLRWarmupScheduler's state holds its inner scheduler (+ the optimizer): never resumable
-    ("zero_lr_warmup", {"zero_lr_warmup": True, "lr_scheduler": "cosine", "lr_warmup_steps": 10}, "zero_lr_warmup"),
     # --moss_ft_lr_phases (4.6)
     ("phases_learning_rate", {"moss_ft_lr_phases": PHASES, "learning_rate": 1e-5}, "learning_rate"),
     ("phases_max_train_steps", {"moss_ft_lr_phases": PHASES, "max_train_steps": 1600}, "max_train_steps"),
@@ -655,9 +653,13 @@ def test_restart_scheduler_with_first_cycle_max_steps(parser, tmp_path):
     validate_with(args, FakeGroup(tmp_path))
 
 
+def test_zero_lr_warmup_uses_the_resumable_wrapper(parser, tmp_path):
+    args = make_args(parser, zero_lr_warmup=True, lr_scheduler="cosine", lr_warmup_steps=2)
+    validate_with(args, FakeGroup(tmp_path))
+
+
 def test_unresumable_scheduler_is_refused():
-    """The generic guard behind the zero_lr_warmup refusal: a scheduler whose state_dict holds objects (kohya's
-    ZeroLRWarmupScheduler keeps its inner scheduler, the optimizer and every parameter) is refused."""
+    """The real wrapper is resumable. A scheduler still saving a live object is not."""
     import torch
 
     from library import train_util
@@ -667,6 +669,8 @@ def test_unresumable_scheduler_is_refused():
     inner = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: 1.0)
     ft_args.check_scheduler_resumable(inner, optimizer)
     wrapped = train_util.ZeroLRWarmupScheduler(optimizer, inner, warmup_steps=2)
+    ft_args.check_scheduler_resumable(wrapped, optimizer)
+    wrapped.unsafe_object = inner
     with pytest.raises(ValueError, match="weights_only") as error:
         ft_args.check_scheduler_resumable(wrapped, optimizer)
     assert "\x1b" not in str(error.value)

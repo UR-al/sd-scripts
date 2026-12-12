@@ -16,63 +16,9 @@ import math
 from functools import partial
 from accelerate.scheduler import AcceleratedScheduler
 from accelerate.optimizer import AcceleratedOptimizer
-from accelerate.state import GradientState
-
-
-# -------- Replicated from transformers.optimization --------
-def _get_wsd_scheduler_lambda(
-    current_step: int,
-    *,
-    num_warmup_steps: int,
-    num_stable_steps: int,
-    num_decay_steps: int,
-    warmup_type: str,
-    decay_type: str,
-    min_lr_ratio: float,
-    num_cycles: float,
-):
-    if current_step < num_warmup_steps:
-        progress = float(current_step) / float(max(1, num_warmup_steps))
-        if warmup_type == "linear":
-            factor = progress
-        elif warmup_type == "cosine":
-            factor = 0.5 * (1.0 - math.cos(math.pi * progress))
-        factor = factor * (1.0 - min_lr_ratio) + min_lr_ratio
-        return max(0.0, factor)
-
-    if current_step < num_warmup_steps + num_stable_steps:
-        return 1.0
-
-    if current_step < num_warmup_steps + num_stable_steps + num_decay_steps:
-        progress = float(current_step - num_warmup_steps - num_stable_steps) / float(max(1, num_decay_steps))
-        if decay_type == "cosine":
-            factor = 0.5 * (1.0 + math.cos(math.pi * float(num_cycles) * 2.0 * progress))
-        factor = factor * (1.0 - min_lr_ratio) + min_lr_ratio
-        return max(0.0, factor)
-    return min_lr_ratio
-
-
-# -------- Replicated from train_util.py --------
-class ZeroLRWarmupScheduler:
-    """Scheduler wrapper that returns LR=0 during warmup, then delegates."""
-
-    def __init__(self, optimizer: torch.optim.Optimizer, inner_scheduler, warmup_steps: int):
-        self.optimizer = optimizer
-        self.inner_scheduler = inner_scheduler
-        self.warmup_steps = warmup_steps
-        self._step_count = 0
-
-    def step(self, epoch=None):
-        self.inner_scheduler.step(epoch)
-        self._step_count += 1
-        if self._step_count <= self.warmup_steps:
-            for group in self.optimizer.param_groups:
-                group["lr"] = 0.0
-
-    def get_last_lr(self):
-        if self._step_count <= self.warmup_steps:
-            return [0.0 for _ in self.optimizer.param_groups]
-        return self.inner_scheduler.get_last_lr()
+from accelerate import Accelerator
+from library.train_util import ZeroLRWarmupScheduler
+from transformers.optimization import _get_wsd_scheduler_lambda
 
 
 # -------- Helper: build scheduler WITHOUT accelerate wrapping --------
@@ -151,15 +97,10 @@ def build_accelerated_scheduler_chain(
     zero_lr_steps = num_warmup_steps if zero_lr_warmup and num_warmup_steps else 0
     wrapper = ZeroLRWarmupScheduler(optimizer, inner_scheduler, warmup_steps=zero_lr_steps)
 
-    # Wrap with accelerate: optimizer first, then scheduler
-    accelerated_optimizer = AcceleratedOptimizer(
-        optimizer,
-        device_placement=False,
-        scaler=None,
-        step_scheduler_with_optimizer=False,
-        gradient_accumulation_steps=gradient_accumulation_steps,
-        gradient_accumulation_kwargs={},
-    )
+    # Accumulation belongs to Accelerator. AcceleratedOptimizer has no
+    # gradient_accumulation_steps or step_scheduler_with_optimizer kwargs.
+    Accelerator(cpu=True, gradient_accumulation_steps=gradient_accumulation_steps)
+    accelerated_optimizer = AcceleratedOptimizer(optimizer, device_placement=False, scaler=None)
     accelerated_scheduler = AcceleratedScheduler(
         wrapper,
         accelerated_optimizer,
@@ -208,10 +149,10 @@ def test_basic_zero_lr_warmup_wsd():
 
         lr_values = []
         for step in range(num_training_steps):
+            lr_values.append(optimizer.param_groups[0]["lr"])
             optimizer.step()
             outer_sched.step()
             optimizer.zero_grad(set_to_none=True)
-            lr_values.append(optimizer.param_groups[0]["lr"])
 
         warmup_end = num_warmup_steps
         stable_mid = num_warmup_steps + meta["num_stable_steps"] // 2
@@ -271,10 +212,10 @@ def test_with_gradient_accumulation_manual():
             if is_sync:
                 # Only call optimizer.step() + scheduler.step() on sync steps
                 # (this is what AcceleratedOptimizer + AcceleratedScheduler does)
+                lr_values.append(optimizer.param_groups[0]["lr"])
                 optimizer.step()
                 outer_sched.step()
                 optimizer.zero_grad(set_to_none=True)
-                lr_values.append(optimizer.param_groups[0]["lr"])
                 optimizer_step += 1
                 inner_step_counts.append(inner_sched.last_epoch)
                 zero_step_counts.append(wrapper._step_count)
@@ -299,8 +240,8 @@ def test_with_gradient_accumulation_manual():
             print(f"  Step {final:4d} (final):        LR={format_lr(lr_values[final])}")
 
         # Verify step counts match
-        assert inner_sched.last_epoch == optimizer_step - 1, \
-            f"FAIL: Inner scheduler last_epoch ({inner_sched.last_epoch}) != optimizer_steps - 1 ({optimizer_step - 1})"
+        assert inner_sched.last_epoch == optimizer_step, \
+            f"FAIL: Inner scheduler last_epoch ({inner_sched.last_epoch}) != optimizer_steps ({optimizer_step})"
         assert wrapper._step_count == optimizer_step, \
             f"FAIL: ZeroLRWarmupScheduler._step_count ({wrapper._step_count}) != optimizer_steps ({optimizer_step})"
 
@@ -381,12 +322,13 @@ def test_accelerated_wrapping_behavior():
 
         # In the real training loop, these are called on every backward pass
         # But AcceleratedOptimizer only actually steps when sync_gradients is True
+        if is_sync:
+            lr_per_opt_step.append(accel_opt.param_groups[0]["lr"])
         accel_opt.step()
         accel_sched.step()
         accel_opt.zero_grad(set_to_none=True)
 
         if is_sync:
-            lr_per_opt_step.append(model.parameters().__next__().data.clone().item() if False else accel_opt.param_groups[0]["lr"])
             optimizer_step += 1
 
         if optimizer_step >= num_training_steps:
@@ -408,11 +350,12 @@ def test_accelerated_wrapping_behavior():
     for batch in range(ga_steps * num_training_steps):
         is_sync = ((batch + 1) % ga_steps == 0)
         accel_sched2.gradient_state.sync_gradients = is_sync
+        if is_sync:
+            lr_values.append(accel_opt2.param_groups[0]["lr"])
         accel_opt2.step()
         accel_sched2.step()
         accel_opt2.zero_grad(set_to_none=True)
         if is_sync:
-            lr_values.append(accel_opt2.param_groups[0]["lr"])
             optimizer_step += 1
         if optimizer_step >= num_training_steps:
             break
@@ -458,13 +401,14 @@ def test_accelerated_wrapping_behavior():
         f"FAIL: ZeroLRWarmupScheduler stepped {len(zero_step_calls)} times but {sync_count} sync steps"
     
     # Verify: inner scheduler last_epoch matches optimizer steps
-    expected_last_epoch = optimizer_step - 1
+    expected_last_epoch = optimizer_step
     assert inner_sched2.last_epoch == expected_last_epoch, \
         f"FAIL: Inner scheduler last_epoch ({inner_sched2.last_epoch}) != expected ({expected_last_epoch})"
 
-    # Verify: ZeroLRWarmupScheduler._step_count matches optimizer steps
-    assert wrapper2._step_count == optimizer_step, \
-        f"FAIL: ZeroLRWarmupScheduler._step_count ({wrapper2._step_count}) != optimizer_steps ({optimizer_step})"
+    # _step_count can also count non-sync batches in Accelerate.
+    assert wrapper2.last_epoch == optimizer_step
+    assert lr_values == lr_per_opt_step
+    assert lr_values[:num_warmup_steps] == [0.0] * num_warmup_steps
 
     # Verify: warmup LR is 0
     if len(lr_values) > 0:
@@ -474,7 +418,7 @@ def test_accelerated_wrapping_behavior():
             f"FAIL: Post-warmup should be max_lr, got {lr_values[num_warmup_steps]}"
 
     print(f"\n  *** VERIFIED: AcceleratedScheduler correctly gates inner step() behind sync_gradients ***")
-    print(f"  *** VERIFIED: _step_count matches optimizer steps (no double-counting) ***")
+    print(f"  *** VERIFIED: actual warmup length follows optimizer steps ***")
 
     print("\n  TEST 3 PASSED\n")
 
@@ -522,10 +466,10 @@ def test_epoch_based_max_steps():
 
         lr_values = []
         for step in range(max_train_steps):  # Only step max_train_steps times (per GPU)
+            lr_values.append(optimizer.param_groups[0]["lr"])
             optimizer.step()
             outer_sched.step()
             optimizer.zero_grad(set_to_none=True)
-            lr_values.append(optimizer.param_groups[0]["lr"])
 
         print(f"  Inner scheduler last_epoch: {inner_sched.last_epoch}")
         print(f"  Inner scheduler expects total: {num_training_steps}")

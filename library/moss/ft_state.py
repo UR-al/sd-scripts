@@ -327,6 +327,8 @@ def write_state(state_dir: str, name: str, *, model, slots: Sequence[ft_host.Par
         if extra_train_state is not None:
             train_state["extra"] = _json_safe(extra_train_state)
         train_state["lr_schedule"] = _json_safe(progress.lr_schedule)
+        if lr_scheduler is not None:
+            train_state["scheduler_class"] = type(lr_scheduler).__name__
         files[TRAIN_STATE_FILE] = _write_json(os.path.join(tmp, TRAIN_STATE_FILE), train_state, fsync)
         for file_name, size in files.items():  # what is on disk is what was written
             if os.path.getsize(os.path.join(tmp, file_name)) != size:
@@ -587,6 +589,14 @@ def load_state(path: str, *, model, slots: Sequence[ft_host.ParamSlot], pool: Op
         logger.info(f"{PREFIX}the state was saved with torch {state.get('torch_version')}, this is {torch.__version__}")
     files = complete["files"]
     new_schedule = bool(getattr(args, "moss_ft_resume_new_lr_schedule", False))
+    if lr_scheduler is not None and not new_schedule and SCHEDULER_FILE in files:
+        # Before the wrapper became resumable it was refused by the FT parser,
+        # so snapshots without a class field always used unwrapped schedules.
+        previous = state.get("scheduler_class")
+        current = type(lr_scheduler).__name__
+        if previous != current and "ZeroLRWarmupScheduler" in (previous, current):
+            raise StateError(f"{PREFIX}--zero_lr_warmup differs from the saved LR scheduler. Restore its settings"
+                             " or pass --moss_ft_resume_new_lr_schedule to restart the LR schedule.")
     own = _own_keys(optimizer) or set()
     fresh_schedule_groups = [{k: v for k, v in group.items()
                               if k != "params" and (k in SCHEDULED_KEYS or k not in own)}

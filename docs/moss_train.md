@@ -356,7 +356,9 @@ seed = 1234
   - `scale_resume` is refused with phases: its extra epochs would have no LR. Add a last phase instead.
 - **Without phases** any kohya scheduler works (`lr_scheduler`, or `lr_scheduler_type` + `lr_scheduler_args`, the
   LoraEasyCustomOptimizer restart schedulers included). It is built at start-up step 2, and a resume continues it
-  exactly. `zero_lr_warmup` is refused: kohya's wrapper cannot be resumed from a state. Use `lr_warmup_steps`.
+  exactly. For a non-phase scheduler, `zero_lr_warmup` keeps the LR at zero for the first
+  `lr_warmup_steps` optimizer updates. The inner schedule advances and resumes from its saved state.
+  To add or remove this wrapper when resuming, use `moss_ft_resume_new_lr_schedule`.
 - `save_last_n_steps` counts steps (kohya): with saves every 1,000 steps, 2000 keeps the last 3 step files.
 - **Timestep distribution:** `timestep_sampling = "moss"` (the Base's pretraining) or the LoRA choice `"sigmoid"`. This
   is the user's recipe decision.
@@ -575,7 +577,7 @@ Until 7.3 is done, the batch / GA in the example config and every time estimate 
   would be faster but not bit-identical to the cache (later, after the smoke run).
 - **Refused:** block compile (`--moss_block_compile`), block swap, RamTorch, DeepSpeed, `full_bf16` / `full_fp16`,
   kohya's validation sets inside the training TOML (`validation_split`, `is_val` subsets: the held-out set is its own
-  TOML, `moss_ft_val_dataset_config`, section 10), `--cache_aug_refresh_epochs`, `--zero_lr_warmup`, and `--scale_resume` with
+  TOML, `moss_ft_val_dataset_config`, section 10), `--cache_aug_refresh_epochs`, and either `--zero_lr_warmup` or `--scale_resume` with
   `--moss_ft_lr_phases`. Each is refused with the reason. An LR scheduler setting that kohya refuses (e.g.
   `lr_warmup_steps` with `lr_scheduler = "constant"`) is refused before the caching starts.
 - **`adafactor_fused`** has no per-parameter skip of non-finite gradients: a non-finite loss stops the run, because the

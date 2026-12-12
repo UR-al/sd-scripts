@@ -28,7 +28,7 @@ injectables `virtual_memory`, `disk_usage`, `exists`. `num_processes > 1` is ref
 - One phase is accepted (a constant LR with warmup). The warmup may end exactly at b_1 (W <= b_1).
 - "One schedule source" also refuses `lr_scheduler_type`, `lr_scheduler_args`, a non-zero `lr_decay_steps` and
   `zero_lr_warmup` together with phases: they would be silently ignored. `lr_scheduler` "adafactor..." is refused in
-  every mode. (`zero_lr_warmup` is now refused in every mode: "Review fixes" 3.)
+  every mode. A later correction to "Review fixes" 3 restored zero-LR warmup for non-phase schedulers.
 - `make_lr_phase_scheduler` returns `LrPhaseScheduler(LambdaLR)`. It sets every group's `lr` / `initial_lr` to LR1.
   `state_dict()` keeps the step count and records the schedule under `moss_ft_lr_phases`.
   `load_state_dict()` rebuilds the base LR and the lambda from the current config, writes the resumed step's LR into
@@ -383,12 +383,12 @@ hyperparameter comparison, the run-folder refusal) - every one caught.
    partly skipped one understated G. Now such a window reports `grad_norm` NaN (not logged; the warning gives the
    stepped part's norm) and does not replace `last_grad_norm`: the next window clips with the last clean window's norm,
    and that is what a state stores. Test: `test_moss_ft_host_adamw.py::test_skipped_window_keeps_the_previous_norm`.
-3. `--zero_lr_warmup` (numerics + integration, the same bug). kohya's ZeroLRWarmupScheduler keeps its inner scheduler
-   object (with the optimizer and every parameter) in its state_dict: scheduler.pt could be written but never read with
-   `weights_only=True`. Refused in every mode (it was refused only with phases). Behind it a generic guard:
+3. `--zero_lr_warmup` was previously refused in all modes. The wrapper now saves only the inner state dict and
+   the current unmasked rates. It can resume mid-warmup with the new optimizer. LR phases still use their own warmup.
+   A change of wrapper on resume requires `--moss_ft_resume_new_lr_schedule`. The generic guard remains in place.
    `ft_args.check_scheduler_resumable` round-trips the scheduler's state and the param groups through `torch.save` /
    `torch.load(weights_only=True)` in the step-4 build (13.), so any other scheduler with objects in its state is refused
-   before the run. Tests: `test_refusals[zero_lr_warmup]`, `test_unresumable_scheduler_is_refused`,
+   before the run. Tests include `test_zero_lr_warmup_uses_the_resumable_wrapper`, `test_unresumable_scheduler_is_refused`,
    `test_allowed_schedulers_build_and_are_resumable` (9 kohya schedulers).
 4. First window at GA 1 (stale clipping, max_grad_norm > 0, no accumulator, no known norm). T2 ran it unclipped
    (deviation 3 above); the reviewer measured exp_avg_sq x2.92 after 40 windows and 21.5 % less movement. Design 3.1
@@ -459,8 +459,8 @@ hyperparameter comparison, the run-folder refusal) - every one caught.
 **Design deviations added here** (beyond T1-T4's): design 4.3 step 7's `set_ckpt_reuse` / `enable_elementwise_compile`
 run at step 1; the step-4 validation builds the scheduler; 3.1's "first window exact" is "measure" at GA 1; 2.2's unsloth
 row and its process row (workers) are replaced by the estimators above; 4.5's disk refusal counts the SavePlan; 4.7's
-state directory gains `param_groups.pt` and the keep policy its "never past the run's position" rule; `zero_lr_warmup`
-is refused.
+state directory gains `param_groups.pt` and the keep policy its "never past the run's position" rule. The later
+zero-LR warmup correction is covered in review fix 3 above.
 
 **Open for the GPU smoke run** (nothing of this ran on CUDA): `host/pinned_cache_gib` against the unsloth and ring
 estimates (7.3 with --unsloth_offload_checkpointing, if used); host RSS per DataLoader worker with CUDA visible (each

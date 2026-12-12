@@ -651,9 +651,8 @@ def param_group_values(optimizer) -> List[dict]:
 
 def check_scheduler_resumable(lr_scheduler, optimizer) -> None:
     """A training state stores lr_scheduler.state_dict() and the param groups (ft_state) and reads them back with
-    torch.load(weights_only=True): plain values and tensors only. A scheduler whose state holds objects (kohya's
-    ZeroLRWarmupScheduler keeps its inner scheduler, which holds the optimizer and every parameter) could be saved
-    but never resumed: refused before the run starts."""
+    torch.load(weights_only=True): plain values and tensors only. Refuse schedulers with unresumable
+    objects in their state before the run starts."""
     import io
 
     buffer = io.BytesIO()
@@ -1411,10 +1410,6 @@ def _check_lr(args) -> Optional[List[Tuple[float, float]]]:
         _refuse(f"lr_scheduler {scheduler!r} (relative-step Adafactor) is not supported: the LR comes from"
                 " --learning_rate or --moss_ft_lr_phases")
     resolve_warmup_steps(getattr(args, "lr_warmup_steps", 0), 1)  # type and range; the steps follow the dataset
-    if getattr(args, "zero_lr_warmup", False):
-        _refuse("--zero_lr_warmup is not supported: kohya's ZeroLRWarmupScheduler keeps its inner scheduler (with the"
-                " optimizer and every parameter) in its state, so a training state could be written but never resumed"
-                " (scheduler.pt is read with torch.load(weights_only=True)). Use --lr_warmup_steps (a linear warmup)")
     text = getattr(args, "moss_ft_lr_phases", None)
     if not text:
         if getattr(args, "learning_rate", None) is None:
@@ -1422,6 +1417,8 @@ def _check_lr(args) -> Optional[List[Tuple[float, float]]]:
         if getattr(args, "max_train_steps", None) is None and getattr(args, "max_train_epochs", None) is None:
             args.max_train_steps = KOHYA_MAX_TRAIN_STEPS
         return None
+    if getattr(args, "zero_lr_warmup", False):
+        _refuse("--zero_lr_warmup is not used with --moss_ft_lr_phases. The phase schedule has its own linear warmup.")
     phases = parse_lr_phases(text)
     lr1 = phases[0][1]
     given = getattr(args, "learning_rate", None)

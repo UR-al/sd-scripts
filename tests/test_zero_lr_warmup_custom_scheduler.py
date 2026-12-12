@@ -63,7 +63,7 @@ def test_rex_annealing_zero_lr_warmup_enabled():
     warmup_steps = 50
     total_steps = 500
 
-    model = torch.nn.Linear(10, 10, device="cuda")
+    model = torch.nn.Linear(10, 10, device="cuda" if torch.cuda.is_available() else "cpu")
     optimizer = torch.optim.AdamW(model.parameters(), lr=base_lr)
 
     args = build_args(
@@ -90,13 +90,13 @@ def test_rex_annealing_zero_lr_warmup_enabled():
 
     # During warmup (steps 1 to warmup_steps), LR should be 0
     for step in range(1, warmup_steps + 1):
+        for group in optimizer.param_groups:
+            assert group["lr"] == 0.0, f"Step {step}: expected zero LR"
         optimizer.step()
         scheduler.step()
-        last_lr = scheduler.get_last_lr()
-        for lr in last_lr:
-            assert lr == 0.0, f"Step {step}: Expected LR=0 during warmup, got {lr}"
 
     # After warmup, LR should be non-zero (following Rex annealing curve)
+    assert all(group["lr"] > 0.0 for group in optimizer.param_groups)
     optimizer.step()
     scheduler.step()
     last_lr = scheduler.get_last_lr()
@@ -113,7 +113,7 @@ def test_rex_annealing_zero_lr_warmup_disabled():
     warmup_steps = 50
     total_steps = 500
 
-    model = torch.nn.Linear(10, 10, device="cuda")
+    model = torch.nn.Linear(10, 10, device="cuda" if torch.cuda.is_available() else "cpu")
     optimizer = torch.optim.AdamW(model.parameters(), lr=base_lr)
 
     args = build_args(
@@ -154,7 +154,7 @@ def test_cosine_annealing_zero_lr_warmup_enabled():
     warmup_steps = 50
     total_steps = 500
 
-    model = torch.nn.Linear(10, 10, device="cuda")
+    model = torch.nn.Linear(10, 10, device="cuda" if torch.cuda.is_available() else "cpu")
     optimizer = torch.optim.AdamW(model.parameters(), lr=base_lr)
 
     args = build_args(
@@ -175,13 +175,13 @@ def test_cosine_annealing_zero_lr_warmup_enabled():
 
     # During warmup, LR should be 0
     for step in range(1, warmup_steps + 1):
+        for group in optimizer.param_groups:
+            assert group["lr"] == 0.0, f"Step {step}: expected zero LR"
         optimizer.step()
         scheduler.step()
-        last_lr = scheduler.get_last_lr()
-        for lr in last_lr:
-            assert lr == 0.0, f"Step {step}: Expected LR=0 during warmup, got {lr}"
 
     # After warmup, LR should be non-zero
+    assert all(group["lr"] > 0.0 for group in optimizer.param_groups)
     optimizer.step()
     scheduler.step()
     last_lr = scheduler.get_last_lr()
@@ -196,7 +196,7 @@ def test_custom_scheduler_no_warmup_steps_zero_lr_warmup_ignored():
     base_lr = 1e-4
     total_steps = 500
 
-    model = torch.nn.Linear(10, 10, device="cuda")
+    model = torch.nn.Linear(10, 10, device="cuda" if torch.cuda.is_available() else "cpu")
     optimizer = torch.optim.AdamW(model.parameters(), lr=base_lr)
 
     # RexAnnealingWarmRestarts with warmup_steps=0 (default)
@@ -228,7 +228,7 @@ def test_rex_warmup_then_annealing_curve_unaffected():
     total_steps = 200
 
     # Run WITHOUT zero_lr_warmup to get the reference curve
-    model_ref = torch.nn.Linear(10, 10, device="cuda")
+    model_ref = torch.nn.Linear(10, 10, device="cuda" if torch.cuda.is_available() else "cpu")
     opt_ref = torch.optim.AdamW(model_ref.parameters(), lr=base_lr)
     args_ref = build_args(
         lr_scheduler_type="LoraEasyCustomOptimizer.RexAnnealingWarmRestarts.RexAnnealingWarmRestarts",
@@ -242,12 +242,12 @@ def test_rex_warmup_then_annealing_curve_unaffected():
 
     ref_lrs = []
     for step in range(1, total_steps + 1):
+        ref_lrs.append(opt_ref.param_groups[0]["lr"])
         opt_ref.step()
         sched_ref.step()
-        ref_lrs.append(sched_ref.get_last_lr()[0])
 
     # Run WITH zero_lr_warmup
-    model_test = torch.nn.Linear(10, 10, device="cuda")
+    model_test = torch.nn.Linear(10, 10, device="cuda" if torch.cuda.is_available() else "cpu")
     opt_test = torch.optim.AdamW(model_test.parameters(), lr=base_lr)
     args_test = build_args(
         lr_scheduler_type="LoraEasyCustomOptimizer.RexAnnealingWarmRestarts.RexAnnealingWarmRestarts",
@@ -260,9 +260,9 @@ def test_rex_warmup_then_annealing_curve_unaffected():
 
     test_lrs = []
     for step in range(1, total_steps + 1):
+        test_lrs.append(opt_test.param_groups[0]["lr"])
         opt_test.step()
         sched_test.step()
-        test_lrs.append(sched_test.get_last_lr()[0])
 
     # During warmup: test should be 0, ref should be > 0
     for i in range(warmup_steps):
