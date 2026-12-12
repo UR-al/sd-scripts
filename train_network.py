@@ -3627,6 +3627,9 @@ class NetworkTrainer:
 
         # resumeする
         train_util.resume_from_local_or_hf_if_specified(accelerator, args)
+        if args.resume:
+            # Saved optimizer groups may point at eval weights even if no initial sample was requested.
+            optimizer_train_fn()
         if routed_async_controller is not None:
             routed_async_controller.refresh_optimizer_groups()
 
@@ -4765,14 +4768,18 @@ class NetworkTrainer:
 
                         if _use_step_func:
                             if accelerator.sync_gradients:
-                                if not (args.max_grad_norm != 0.0 or args.edm2_loss_weighting):
-                                    accelerator.unscale_gradients()
                                 avg_loss = _step_func_loss_accum / accumulation_counter
-                                _raw_optimizer.step_func(avg_loss)
                                 _step_func_loss_accum = 0.0
-                                scaler = getattr(optimizer, 'scaler', None)
-                                if scaler is not None:
-                                    scaler.update()
+                                if callable(getattr(type(_raw_optimizer), "step_with_loss", None)):
+                                    train_util.step_optimizer(optimizer, accelerator, avg_loss, window_mean=True)
+                                else:
+                                    # Third-party optimizers that only expose step_func.
+                                    if not (args.max_grad_norm != 0.0 or args.edm2_loss_weighting):
+                                        accelerator.unscale_gradients()
+                                    _raw_optimizer.step_func(avg_loss)
+                                    scaler = getattr(optimizer, 'scaler', None)
+                                    if scaler is not None:
+                                        scaler.update()
                         else:
                             optimizer.step()
                         self.precision_reporter.log_optimizer_state(

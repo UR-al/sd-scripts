@@ -7366,8 +7366,35 @@ def get_optimizer(args, trainable_params, optimizer_kwargs: Optional[Dict] = Non
     return optimizer_name, optimizer_args, optimizer
 
 
+def step_optimizer(optimizer, accelerator, loss, *, window_mean=False):
+    """Keep AMP overflow handling on the prepared optimizer, including loss-dependent steps."""
+    raw = getattr(optimizer, "optimizer", optimizer)
+    if not callable(getattr(type(raw), "step_with_loss", None)):
+        return optimizer.step()
+    if not window_mean:
+        current = loss.detach().float()
+        total, count = getattr(raw, "_loss_window", (0.0, 0))
+        total, count = total + current, count + 1
+        if not accelerator.sync_gradients:
+            raw._loss_window = (total, count)
+            return None
+        raw._loss_window = (0.0, 0)
+        loss = total / count
+    if accelerator.num_processes > 1:
+        if not isinstance(loss, torch.Tensor):
+            loss = torch.tensor(loss, device=accelerator.device)
+        loss = accelerator.reduce(loss, reduction="mean")
+    return raw.step_with_loss(float(loss), optimizer.step)
+
+
+def _optimizer_swaps_weights(args: argparse.Namespace) -> bool:
+    # These optimizers also swap weights for evaluation but keep their ordinary LR schedulers.
+    swaps_weights = (args.optimizer_type or "").lower().split(".")[-1] in ("amuse", "snoo_asgd")
+    return (swaps_weights or is_schedulefree_optimizer(args)) and not getattr(args, "fused_optimizer_groups", False)
+
+
 def get_optimizer_train_eval_fn(optimizer: Optimizer, args: argparse.Namespace) -> Tuple[Callable, Callable]:
-    if not is_schedulefree_optimizer(args) or getattr(args, "fused_optimizer_groups", False):
+    if not _optimizer_swaps_weights(args):
         # return dummy func
         return lambda: None, lambda: None
 
@@ -7378,35 +7405,46 @@ def get_optimizer_train_eval_fn(optimizer: Optimizer, args: argparse.Namespace) 
     return train_fn, eval_fn
 
 
-def is_schedulefree_plus_optimizer(args: argparse.Namespace) -> bool:
-    sfp_suffixes = ["schedulefreeplus"]
-    lower_case_optimizer_type = args.optimizer_type.lower()
+class OptimizerOutputMode:
+    """Swap schedule-free parameters only around saves or samples, never on ordinary micro-steps."""
 
-    for sfp_suffix in sfp_suffixes:
-        if lower_case_optimizer_type.endswith(sfp_suffix):
-            return True
-        
-    return False
+    def __init__(self, optimizer, args, after_swap=None):
+        self.args = args
+        self.after_swap = after_swap
+        self.enabled = _optimizer_swaps_weights(args)
+        self.evaluating = False
+        self._train, self._eval = get_optimizer_train_eval_fn(optimizer, args)
+        if self.enabled and getattr(args, "resume", None):
+            self._swap(self._train)  # optimizer state may have been saved with the evaluation weights
+
+    def _swap(self, change):
+        change()
+        if self.after_swap is not None:
+            self.after_swap()
+
+    def train(self):
+        if self.evaluating:
+            self._swap(self._train)
+            self.evaluating = False
+
+    def for_output(self, step, epoch=None, *, final=False):
+        if not self.enabled or self.evaluating:
+            return
+        interval = self.args.save_every_n_steps if epoch is None else self.args.save_every_n_epochs
+        index = step if epoch is None else epoch
+        if final or (interval and index and index % interval == 0) or should_sample_images(self.args, epoch, step):
+            self._swap(self._eval)
+            self.evaluating = True
+
+
+def is_schedulefree_plus_optimizer(args: argparse.Namespace) -> bool:
+    return (args.optimizer_type or "").lower().endswith("schedulefreeplus")
 
 def is_schedulefree_optimizer(args: argparse.Namespace) -> bool:
-    schedulefree_suffixes = ["schedulefree", "schedulefreewrapper", "schedulefreeplus", "soda"]
-    lower_case_optimizer_type = args.optimizer_type.lower()
-
-    for schedulefree_suffix in schedulefree_suffixes:
-        if lower_case_optimizer_type.endswith(schedulefree_suffix):
-            return True
-        
-    return False
+    return (args.optimizer_type or "").lower().endswith(("schedulefree", "schedulefreewrapper", "schedulefreeplus", "soda"))
 
 def is_wrapper_optimizer(args: argparse.Namespace) -> bool:
-    wrapper_suffixes = ["schedulefreewrapper", "snoo_asgd", "sodawrapper"]
-    lower_case_optimizer_type = args.optimizer_type.lower()
-
-    for wrapper_suffix in wrapper_suffixes:
-        if lower_case_optimizer_type.endswith(wrapper_suffix):
-            return True
-        
-    return False
+    return (args.optimizer_type or "").lower().endswith(("schedulefreewrapper", "snoo_asgd", "sodawrapper"))
 
 
 # get_optimizer's built-in names (lower case) -> (module, class). get_optimizer itself is left as upstream wrote it (each

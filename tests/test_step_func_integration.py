@@ -46,6 +46,53 @@ def _make_step_func_optimizer(model: nn.Module, **kwargs) -> AdamWScheduleFreePl
     return opt
 
 
+def test_loss_aware_step_preserves_amp_skip_and_forgets_previous_window():
+    from types import SimpleNamespace
+    from library.train_util import step_optimizer
+    model = _SimpleModel()
+    opt = _make_step_func_optimizer(model, warmup_steps=0)
+    scaler = torch.amp.GradScaler("cpu", init_scale=16.)
+    wrapper = SimpleNamespace(optimizer=opt, step=lambda: (scaler.step(opt), scaler.update()))
+    accelerator = SimpleNamespace(sync_gradients=False, num_processes=1)
+    initial = model.linear.weight.detach().clone()
+    with patch.object(opt, "step_func", wraps=opt.step_func) as run:
+        for index, value in enumerate((1., 3., 5., 7.)):
+            accelerator.sync_gradients = bool(index % 2)
+            loss = model.linear.weight.sum()
+            loss = loss - loss.detach() + value
+            scaler.scale(loss / 2).backward()
+            if index == 1:
+                model.linear.weight.grad.fill_(torch.inf)
+            step_optimizer(wrapper, accelerator, loss)
+            if index == 1:
+                torch.testing.assert_close(model.linear.weight, initial, rtol=0, atol=0)
+                assert scaler.get_scale() == 8.
+            if accelerator.sync_gradients:
+                opt.zero_grad(set_to_none=True)
+        run.assert_called_once_with(6.)
+    assert not torch.equal(initial, model.linear.weight)
+    with pytest.raises(NotImplementedError):
+        opt.step()
+
+
+def test_loss_aware_step_reduces_global_mean_and_keeps_normal_step_untouched():
+    from types import SimpleNamespace
+    from library.train_util import step_optimizer
+    model = _SimpleModel()
+    opt = _make_step_func_optimizer(model, warmup_steps=0)
+    def mean(local_loss, reduction):
+        assert reduction == "mean"
+        return (local_loss + 10.) / 2
+    accelerator = SimpleNamespace(sync_gradients=True, num_processes=2, reduce=mean)
+    model.linear.weight.grad = torch.ones_like(model.linear.weight)
+    with patch.object(opt, "step_func", wraps=opt.step_func) as run:
+        step_optimizer(opt, accelerator, torch.tensor(4.))
+        run.assert_called_once_with(7.)
+    normal = SimpleNamespace(step=MagicMock())
+    step_optimizer(normal, accelerator, None)
+    normal.step.assert_called_once_with()
+
+
 def _make_adam_optimizer(model: nn.Module, **kwargs) -> torch.optim.AdamW:
     """Create a standard AdamW optimizer."""
     return torch.optim.AdamW(model.parameters(), lr=1e-4, **kwargs)
@@ -159,9 +206,11 @@ class TestStepFuncBasicOperation:
         model = _SimpleModel()
         opt = _make_step_func_optimizer(model)
 
-        # Do a forward/backward to get gradients
-        x = torch.randn(2, 4)
-        loss = model(x).sum()
+        # The Polyak rule correctly gives zero for a negative first loss. Exercise a positive objective here.
+        with torch.no_grad():
+            model.linear.weight.fill_(0.25)
+        x = torch.ones(2, 4)
+        loss = model(x).square().mean()
         loss.backward()
 
         params_before = [p.clone() for p in model.parameters()]
@@ -173,6 +222,25 @@ class TestStepFuncBasicOperation:
             for before, after in zip(params_before, model.parameters())
         )
         assert changed, "step_func should modify at least one parameter"
+
+    def test_nonpositive_initial_loss_clamps_the_learning_rate(self):
+        model = _SimpleModel()
+        opt = _make_step_func_optimizer(model)
+        model(torch.ones(2, 4)).sum().backward()
+        before = model.linear.weight.detach().clone()
+        opt.step_func(-1.0)
+        assert opt.param_groups[0]["polyak_lr"] == 0.0
+        assert torch.equal(before, model.linear.weight)
+
+    @pytest.mark.parametrize("coefficient, expected", [(0.0, 0.25), (0.5, 0.625)])
+    def test_loss_ema_can_be_disabled(self, coefficient, expected):
+        model = _SimpleModel()
+        opt = _make_step_func_optimizer(model, polyak_f_ema=coefficient)
+        for value in (1.0, 0.25):
+            opt.zero_grad()
+            model(torch.ones(2, 4)).sum().backward()
+            opt.step_func(value)
+        assert opt.param_groups[0]["function_value_ema"] == expected
 
     def test_step_func_increments_k(self):
         model = _SimpleModel()
