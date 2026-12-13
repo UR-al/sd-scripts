@@ -323,8 +323,10 @@ class DyLoRANetwork(torch.nn.Module):
                 logger.info("apply LoRA to Conv2d with kernel size (3,3).")
 
         # create module instances
-        def create_modules(is_unet, root_module: torch.nn.Module, target_replace_modules) -> List[DyLoRAModule]:
-            prefix = DyLoRANetwork.LORA_PREFIX_UNET if is_unet else DyLoRANetwork.LORA_PREFIX_TEXT_ENCODER
+        def create_modules(is_unet, root_module: torch.nn.Module, target_replace_modules, encoder_index=None) -> List[DyLoRAModule]:
+            prefix = self.LORA_PREFIX_UNET if is_unet else self.LORA_PREFIX_TEXT_ENCODER
+            if not is_unet and encoder_index is not None:
+                prefix += str(encoder_index)
             loras = []
             for name, module in root_module.named_modules():
                 if module.__class__.__name__ in target_replace_modules:
@@ -358,7 +360,7 @@ class DyLoRANetwork(torch.nn.Module):
                             loras.append(lora)
             return loras
 
-        text_encoders = text_encoder if type(text_encoder) == list else [text_encoder]
+        text_encoders = text_encoder if isinstance(text_encoder, (list, tuple)) else [text_encoder]
 
         self.text_encoder_loras = []
         for i, text_encoder in enumerate(text_encoders):
@@ -369,7 +371,7 @@ class DyLoRANetwork(torch.nn.Module):
                 index = None
                 logger.info("create LoRA for Text Encoder")
 
-            text_encoder_loras = create_modules(False, text_encoder, DyLoRANetwork.TEXT_ENCODER_TARGET_REPLACE_MODULE)
+            text_encoder_loras = create_modules(False, text_encoder, self.TEXT_ENCODER_TARGET_REPLACE_MODULE, index)
             self.text_encoder_loras.extend(text_encoder_loras)
 
         # self.text_encoder_loras = create_modules(False, text_encoder, DyLoRANetwork.TEXT_ENCODER_TARGET_REPLACE_MODULE)
