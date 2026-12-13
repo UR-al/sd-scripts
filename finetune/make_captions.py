@@ -1,7 +1,5 @@
 import argparse
-import glob
 import os
-import json
 import random
 
 from pathlib import Path
@@ -44,9 +42,8 @@ class ImageLoadingTransformDataset(torch.utils.data.Dataset):
         img_path = self.images[idx]
 
         try:
-            image = to_srgb(Image.open(img_path))
-            # convert to tensor temporarily so dataloader will accept it
-            tensor = IMAGE_TRANSFORM(image)
+            with Image.open(img_path) as source:
+                tensor = IMAGE_TRANSFORM(to_srgb(source))
         except Exception as e:
             logger.error(f"Could not load image path / 画像を読み込めません: {img_path}, error: {e}")
             return None
@@ -79,22 +76,20 @@ def main(args):
     np.random.seed(seed)
     random.seed(seed)
 
-    if not os.path.exists("blip"):
-        args.train_data_dir = os.path.abspath(args.train_data_dir)  # convert to absolute path
-
-        cwd = os.getcwd()
-        logger.info(f"Current Working Directory is: {cwd}")
-        os.chdir("finetune")
-        if not is_url(args.caption_weights) and not os.path.isfile(args.caption_weights):
-            args.caption_weights = os.path.join("..", args.caption_weights)
-
     logger.info(f"load images from {args.train_data_dir}")
     train_data_dir_path = Path(args.train_data_dir)
     image_paths = glob_images_pathlib(train_data_dir_path, args.recursive)
     logger.info(f"found {len(image_paths)} images.")
 
-    logger.info(f"loading BLIP caption: {args.caption_weights}")
-    model = blip_decoder(pretrained=args.caption_weights, image_size=IMAGE_SIZE, vit="large", med_config="./blip/med_config.json")
+    # Keep data and local checkpoint paths relative to the caller. Older invocations
+    # also looked for a relative checkpoint beside this script.
+    script_dir = Path(__file__).resolve().parent
+    weights = args.caption_weights
+    if not is_url(weights) and not Path(weights).is_file() and (script_dir / weights).is_file():
+        weights = str(script_dir / weights)
+    logger.info(f"loading BLIP caption: {weights}")
+    model = blip_decoder(pretrained=weights, image_size=IMAGE_SIZE, vit="large",
+                         med_config=str(script_dir / "blip" / "med_config.json"))
     model.eval()
     model = model.to(device)
     logger.info("BLIP loaded")
@@ -120,8 +115,8 @@ def main(args):
                     logger.info(f'{image_path} {caption}')
 
     # 読み込みの高速化のためにDataLoaderを使うオプション
+    dataset = ImageLoadingTransformDataset(image_paths)
     if args.max_data_loader_n_workers is not None:
-        dataset = ImageLoadingTransformDataset(image_paths)
         data = torch.utils.data.DataLoader(
             dataset,
             batch_size=args.batch_size,
@@ -131,24 +126,17 @@ def main(args):
             drop_last=False,
         )
     else:
-        data = [[(None, ip)] for ip in image_paths]
+        # Avoid creating an iterator that consumes the RNG used by nucleus sampling.
+        data = ((dataset[i],) for i in range(len(dataset)))
 
     b_imgs = []
-    for data_entry in tqdm(data, smoothing=0.0):
+    total = len(data) if args.max_data_loader_n_workers is not None else len(dataset)
+    for data_entry in tqdm(data, total=total, smoothing=0.0):
         for data in data_entry:
             if data is None:
                 continue
 
             img_tensor, image_path = data
-            if img_tensor is None:
-                try:
-                    raw_image = Image.open(image_path)
-                    raw_image = to_srgb(raw_image)
-                    img_tensor = IMAGE_TRANSFORM(raw_image)
-                except Exception as e:
-                    logger.error(f"Could not load image path / 画像を読み込めません: {image_path}, error: {e}")
-                    continue
-
             b_imgs.append((image_path, img_tensor))
             if len(b_imgs) >= args.batch_size:
                 run_batch(b_imgs)

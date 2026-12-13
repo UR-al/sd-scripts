@@ -1,4 +1,9 @@
 """Small random BLIP components exercise the caption path without external weights."""
+from pathlib import Path
+import random
+
+import numpy as np
+from PIL import Image
 import pytest
 import torch
 
@@ -49,3 +54,42 @@ def test_blip_vision_checkpoint_and_caption_projection(tmp_path):
         model, info = load_checkpoint(model, str(checkpoint))
         assert not info.missing_keys and not info.unexpected_keys
         torch.testing.assert_close(model.visual_encoder(inputs), features, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("workers", [None, 0])
+def test_blip_captions_resolve_relative_paths_from_the_caller(tmp_path, monkeypatch, workers):
+    from finetune import make_captions
+    from finetune.blip import blip
+    from library import device_utils
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(device_utils, "get_preferred_device", lambda: torch.device("cpu"))
+    images = tmp_path / "data"
+    images.mkdir()
+    Image.new("RGB", (8, 10), "blue").save(images / "one.png")
+    (images / "other.png").write_bytes(b"bad header")
+    (tmp_path / "local.pth").touch()
+
+    class Model(torch.nn.Module):
+        def generate(self, imgs, **kwargs):
+            assert imgs.shape == (1, 3, 384, 384)
+            return ["one"]
+
+    def decoder(pretrained, med_config, **kwargs):
+        assert Path(pretrained).resolve() == tmp_path / "local.pth"
+        assert Path(med_config).resolve() == Path(blip.__file__).with_name("med_config.json").resolve()
+        return Model()
+
+    monkeypatch.setattr(blip, "blip_decoder", decoder)
+    args = make_captions.setup_parser().parse_args(["data", "--caption_weights", "local.pth", "--batch_size", "2"])
+    args.max_data_loader_n_workers = workers
+    python_state, numpy_state = random.getstate(), np.random.get_state()
+    try:
+        with torch.random.fork_rng(devices=[]):
+            make_captions.main(args)
+    finally:
+        random.setstate(python_state)
+        np.random.set_state(numpy_state)
+    assert Path.cwd() == tmp_path
+    assert (images / "one.caption").read_text(encoding="utf-8") == "one\n"
+    assert not (images / "other.caption").exists()
