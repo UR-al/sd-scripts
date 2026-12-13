@@ -1,0 +1,78 @@
+"""Exercise WD14's file and batch handling without external models or downloads."""
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import numpy as np
+from PIL import Image
+import pytest
+
+
+def setup_tagger(tmp_path, monkeypatch, *, mapped=False, fixed=0):
+    from finetune import tag_images_by_wd14_tagger as wd
+
+    root = tmp_path / "test_model"
+    model = root / "mapped" if mapped else root
+    model.mkdir(parents=True)
+    (model / ("model_optimized.onnx" if mapped else "model.onnx")).touch()
+    if mapped:
+        mapping = {0: {"tag": "red", "category": "General"}, 1: {"tag": "untouched", "category": "General"},
+                   2: {"tag": "blue", "category": "Character"}}
+        (model / "tag_mapping.json").write_text(json.dumps(mapping), encoding="utf-8")
+    else:
+        (model / "selected_tags.csv").write_text(
+            "tag_id,name,category,count\n0,a,9,0\n1,b,9,0\n2,c,9,0\n3,d,9,0\n"
+            "4,red,0,0\n5,untouched,0,0\n6,blue,4,0\n", encoding="utf-8",
+        )
+
+    images = tmp_path / "images"
+    images.mkdir()
+    calls = []
+
+    # Emulate the shape contract of the optional ONNX Runtime plugin.
+    ns = SimpleNamespace
+    batch = ns(dim_value=fixed)
+    node = ns(name="pixels", type=ns(tensor_type=ns(shape=ns(dim=[batch]))))
+    monkeypatch.setitem(sys.modules, "onnx", ns(load=lambda _: ns(graph=ns(input=[node]))))
+
+    def run(_, inputs):
+        array = inputs["pixels"]
+        assert len(array) and (not fixed or len(array) == fixed)
+        assert array.dtype == np.float32
+        assert array.shape[1:] == ((3, 448, 448) if mapped else (448, 448, 3))
+        calls.append(len(array))
+        scores = [4, 3, 2] if mapped else [0, 0, 0, 0, .9, .8, .7]
+        return [np.tile(np.asarray(scores, dtype=np.float32), (len(array), 1))]
+
+    monkeypatch.setitem(sys.modules, "onnxruntime", ns(
+        get_available_providers=lambda: ["CPUExecutionProvider"], InferenceSession=lambda *a, **kw: ns(run=run),
+    ))
+    cli = [str(images), "--onnx", "--model_dir", str(tmp_path), "--repo_id", "test/model" + ("/mapped" if mapped else ""),
+           "--batch_size", "2"]
+    for key in ("general", "character", "copyright", "meta", "model", "artist"):
+        cli.extend([f"--{key}_threshold", "0.5"])
+
+    def invoke(*extra):
+        wd.main(wd.setup_parser().parse_args([*cli, *extra]))
+
+    return images, calls, invoke
+
+
+@pytest.mark.parametrize("workers", [None, 0])
+@pytest.mark.parametrize("fixed", [0, 2])
+def test_mixed_or_empty_wd_batches_preserve_good_inputs(tmp_path, monkeypatch, workers, fixed):
+    paths, calls, invoke = setup_tagger(tmp_path, monkeypatch, fixed=fixed)
+    for name in ("00", "01", "03"):
+        (paths / f"{name}.png").write_bytes(b"bad header")
+    for name in ("02", "04"):
+        Image.new("RGB", (18, 9), "red").save(paths / f"{name}.png")
+    output = tmp_path / "result.json"
+    args = [] if workers is None else ["--max_data_loader_n_workers", str(workers)]
+    invoke("--output_path", str(output), *args)
+    assert calls == [fixed or 1, fixed or 1]
+    saved = json.loads(output.read_text(encoding="utf-8"))
+    assert {Path(k).stem: v for k, v in saved.items()} == {
+        name: {"tags": "red, untouched, blue", "image_size": [18, 9]} for name in ("02", "04")
+    }
+    assert not list(paths.glob("*.txt"))

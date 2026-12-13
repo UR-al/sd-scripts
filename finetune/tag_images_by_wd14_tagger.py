@@ -73,7 +73,7 @@ class ImageLoadingPrepDataset(torch.utils.data.Dataset):
     def __len__(self):
         return math.ceil(len(self.image_paths) / self.batch_size)
 
-    def __getitem__(self, batch_index: int) -> tuple[str, np.ndarray, tuple[int, int]]:
+    def __getitem__(self, batch_index: int) -> tuple[list[str], np.ndarray, list[tuple[int, int]]]:
         image_index_start = batch_index * self.batch_size
         image_index_end = min((batch_index + 1) * self.batch_size, len(self.image_paths))
 
@@ -84,9 +84,9 @@ class ImageLoadingPrepDataset(torch.utils.data.Dataset):
             img_path = str(self.image_paths[idx])
 
             try:
-                image = Image.open(img_path)
-                image_size = image.size
-                image = preprocess_image(image)
+                with Image.open(img_path) as source:
+                    image_size = source.size
+                    image = preprocess_image(source)
 
                 batch_image_paths.append(img_path)
                 images.append(image)
@@ -94,7 +94,7 @@ class ImageLoadingPrepDataset(torch.utils.data.Dataset):
             except Exception as e:
                 logger.error(f"Could not load image path / 画像を読み込めません: {img_path}, error: {e}")
 
-        images = np.stack(images) if len(images) > 0 else np.zeros((0, IMAGE_SIZE, IMAGE_SIZE, 3))
+        images = np.stack(images) if images else np.empty((0, IMAGE_SIZE, IMAGE_SIZE, 3), dtype=np.float32)
         return batch_image_paths, images, image_sizes
 
 
@@ -167,6 +167,7 @@ def main(args):
         logger.info("using existing wd14 tagger model")
 
     # モデルを読み込む
+    fixed_batch_size = None
     if args.onnx:
         import onnx
         import onnxruntime as ort
@@ -183,17 +184,12 @@ def main(args):
 
         model = onnx.load(onnx_path)
         input_name = model.graph.input[0].name
-        try:
-            batch_size = model.graph.input[0].type.tensor_type.shape.dim[0].dim_value
-        except Exception:
-            batch_size = model.graph.input[0].type.tensor_type.shape.dim[0].dim_param
-
-        if args.batch_size != batch_size and not isinstance(batch_size, str) and batch_size > 0:
-            # some rebatch model may use 'N' as dynamic axes
-            logger.warning(
-                f"Batch size {args.batch_size} doesn't match onnx model batch size {batch_size}, use model batch size {batch_size}"
-            )
-            args.batch_size = batch_size
+        dims = model.graph.input[0].type.tensor_type.shape.dim
+        if dims and dims[0].dim_value > 0:  # dynamic batch sizes have no positive dim_value
+            fixed_batch_size = dims[0].dim_value
+        if fixed_batch_size and args.batch_size != fixed_batch_size:
+            logger.warning(f"Batch size {args.batch_size} doesn't match ONNX model batch size, using {fixed_batch_size}")
+            args.batch_size = fixed_batch_size
 
         del model
 
@@ -343,13 +339,15 @@ def main(args):
         result = {}
 
         if args.onnx:
-            # if len(imgs) < args.batch_size:
-            #     imgs = np.concatenate([imgs, np.zeros((args.batch_size - len(imgs), IMAGE_SIZE, IMAGE_SIZE, 3))], axis=0)
+            valid = len(imgs)
+            # A static graph also requires a full batch after corrupt images are removed.
+            if fixed_batch_size and valid < fixed_batch_size:
+                imgs = np.pad(imgs, ((0, fixed_batch_size - valid), (0, 0), (0, 0), (0, 0)))
             if not default_format:
                 imgs = imgs.transpose(0, 3, 1, 2)  # to NCHW
                 imgs = imgs / 127.5 - 1.0
             probs = ort_sess.run(None, {input_name: imgs})[0]  # onnx output numpy
-            probs = probs[: len(imgs)]  # remove padding
+            probs = probs[:valid]
         else:
             probs = model(imgs, training=False)
             probs = probs.numpy()
@@ -535,45 +533,24 @@ def main(args):
 
         return result
 
-    # 読み込みの高速化のためにDataLoaderを使うオプション
+    # The dataset already batches images and filters failed decodes in both modes.
+    dataset = ImageLoadingPrepDataset(image_paths, args.batch_size)
     if args.max_data_loader_n_workers is not None:
-        dataset = ImageLoadingPrepDataset(image_paths, args.batch_size)
         data = torch.utils.data.DataLoader(
             dataset,
-            batch_size=1,
+            batch_size=None,
             shuffle=False,
             num_workers=args.max_data_loader_n_workers,
             collate_fn=collate_fn_no_op,
-            drop_last=False,
         )
     else:
-        # data = [[(ip, None, None)] for ip in image_paths]
-        data = [[]]
-        for ip in image_paths:
-            if len(data[-1]) >= args.batch_size:
-                data.append([])
-            data[-1].append((ip, None, None))
+        data = (dataset[i] for i in range(len(dataset)))
 
     results = {}
-    for data_entry in tqdm(data, smoothing=0.0):
-        if data_entry is None or len(data_entry) == 0:
+    for batch in tqdm(data, total=len(dataset), smoothing=0.0):
+        if not batch[0]:
             continue
-
-        if data_entry[0][1] is None:
-            # No preloaded image, need to load
-            images = []
-            image_sizes = []
-            for image_path, _, _ in data_entry:
-                image = Image.open(image_path)
-                image_size = image.size
-                image = preprocess_image(image)
-                images.append(image)
-                image_sizes.append(image_size)
-            b_imgs = ([ip for ip, _, _ in data_entry], np.stack(images), image_sizes)
-        else:
-            b_imgs = data_entry[0]
-
-        r = run_batch(b_imgs)
+        r = run_batch(batch)
         if args.output_path and r is not None:
             results.update(r)
 
