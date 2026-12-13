@@ -2,7 +2,7 @@
 Tests for dynamic multi-loss weighting (none/dwa/gradnorm), PatchTopologyLoss
 mask support, mask extraction from batches, and FLUX metadata integration.
 
-CUDA is assumed to be available; GPU-dependent tests are skipped if it is not.
+Tensor tests run on CUDA when available and CPU otherwise.
 """
 
 import argparse
@@ -17,9 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from library.dynamic_loss_weighting import DynamicLossWeighter, build_weighter_from_args
 from library.patch_topology_loss import PatchTopologyLoss, extract_spatial_mask
-
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+from tests._math_device import DEVICE
 
 
 # ──────────────────────────────────────────────
@@ -112,11 +110,10 @@ class TestDWA:
 
 
 # ──────────────────────────────────────────────
-# GradNorm behavior (CUDA)
+# GradNorm behavior
 # ──────────────────────────────────────────────
 
 
-@requires_cuda
 class TestGradNorm:
     def _make_losses(self):
         """Tiny shared-parameter model: two losses on the same parameters."""
@@ -209,11 +206,10 @@ class TestExtractSpatialMask:
 
 
 # ──────────────────────────────────────────────
-# PatchTopologyLoss mask support (CUDA)
+# PatchTopologyLoss mask support
 # ──────────────────────────────────────────────
 
 
-@requires_cuda
 class TestPatchTopologyMask:
     def _loss(self, **kw):
         defaults = dict(loss_weight=1.0, tau_latent=0.1, tau_target=0.1, scale_levels=1,

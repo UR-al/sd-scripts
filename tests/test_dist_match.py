@@ -1,4 +1,4 @@
-"""CUDA coverage for stationary multi-scale random-feature MMD matching."""
+"""CPU and CUDA coverage for stationary multi-scale random-feature MMD matching."""
 
 import argparse
 from types import SimpleNamespace
@@ -7,15 +7,15 @@ import pytest
 import torch
 
 from library import adv_cache, dist_match
+from tests._math_device import DEVICE
 
-
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="stationary adv tests require CUDA")
+get_rng_state = torch.cuda.get_rng_state if DEVICE.type == "cuda" else torch.get_rng_state
 
 
 def _randn(shape, seed):
-    generator = torch.Generator(device="cuda")
+    generator = torch.Generator(device=DEVICE)
     generator.manual_seed(seed)
-    return torch.randn(shape, device="cuda", generator=generator)
+    return torch.randn(shape, device=DEVICE, generator=generator)
 
 
 def _build_reference(samples=None):
@@ -30,7 +30,7 @@ def _build_reference(samples=None):
         features=16,
         bandwidths="",
         seed=0x5A17C0DE,
-        device=torch.device("cuda"),
+        device=DEVICE,
     )
 
 
@@ -47,13 +47,13 @@ def test_pool_tokenizer_is_bounded_and_differentiable():
 
 def test_reference_build_loss_gradient_and_rng_neutrality():
     samples = [_randn((4, 16, 12), seed) for seed in (11, 12, 13)]
-    rng_state = torch.cuda.get_rng_state()
+    rng_state = get_rng_state()
     references = _build_reference(samples)
-    assert torch.equal(rng_state, torch.cuda.get_rng_state())
+    assert torch.equal(rng_state, get_rng_state())
     assert set(references) == {"16x12"}
     assert len(references["16x12"]["bands"]) == 3
     for band in references["16x12"]["bands"]:
-        assert band["mu"].device.type == "cuda"
+        assert band["mu"].device.type == DEVICE.type
         assert band["mu"].numel() == band["omega"].shape[0] * band["omega"].shape[1]
         assert torch.isfinite(band["mu"]).all()
 
@@ -81,7 +81,7 @@ def test_trainer_adv_term_decomposes_loss_and_backpropagates():
     trainer.post_process_loss = lambda loss, *args: loss
 
     predicted_clean = _randn((1, 4, 16, 12), 87).requires_grad_(True)
-    initial_loss = torch.tensor(1.75, device="cuda", requires_grad=True)
+    initial_loss = torch.tensor(1.75, device=DEVICE, requires_grad=True)
     expected_adv = dist_match.adv_per_sample_loss(
         predicted_clean, references, levels=2, tokens_per_band=24
     ).mean() * trainer.adv_scale
@@ -89,11 +89,11 @@ def test_trainer_adv_term_decomposes_loss_and_backpropagates():
         initial_loss,
         predicted_clean,
         clean=predicted_clean.detach(),
-        timesteps=torch.tensor([500], device="cuda"),
+        timesteps=torch.tensor([500], device=DEVICE),
         weighting=None,
         noise_scheduler=None,
         args=SimpleNamespace(),
-        batch={"loss_weights": torch.ones(1, device="cuda")},
+        batch={"loss_weights": torch.ones(1, device=DEVICE)},
     )
     assert torch.allclose(final_loss, initial_loss + expected_adv)
     assert torch.allclose(trainer.adv_loss_value, expected_adv.detach())
@@ -106,13 +106,13 @@ def test_cache_round_trip_and_signature_validation(tmp_path):
     references = _build_reference()
     path = tmp_path / "stationary-adv.pt"
     adv_cache.save_adv_cache(str(path), "test-signature", references)
-    loaded = adv_cache.load_adv_cache(str(path), "test-signature", torch.device("cuda"))
+    loaded = adv_cache.load_adv_cache(str(path), "test-signature", DEVICE)
     assert loaded.keys() == references.keys()
     for original_band, loaded_band in zip(references["16x12"]["bands"], loaded["16x12"]["bands"]):
-        assert loaded_band["mu"].device.type == "cuda"
+        assert loaded_band["mu"].device.type == DEVICE.type
         assert torch.allclose(original_band["mu"], loaded_band["mu"])
     with pytest.raises(ValueError, match="invalid or stale"):
-        adv_cache.load_adv_cache(str(path), "different-signature", torch.device("cuda"))
+        adv_cache.load_adv_cache(str(path), "different-signature", DEVICE)
 
 
 def test_trainer_builds_then_reuses_dataset_reference_cache(tmp_path):
@@ -147,7 +147,7 @@ def test_trainer_builds_then_reuses_dataset_reference_cache(tmp_path):
     dataset_group = SimpleNamespace(datasets=[dataset])
     accelerator = SimpleNamespace(
         is_main_process=True,
-        device=torch.device("cuda"),
+        device=DEVICE,
         wait_for_everyone=lambda: None,
     )
     args = SimpleNamespace(
@@ -191,9 +191,9 @@ def test_bandwidth_parser_and_validation():
 
 
 def test_snr_gate_is_detached_batch_mean_one():
-    timesteps = torch.tensor([0.1, 0.5, 0.9], device="cuda")
+    timesteps = torch.tensor([0.1, 0.5, 0.9], device=DEVICE)
     weights = dist_match.adv_snr_weights(timesteps, mode="flow", timesteps_in_sigma=True)
-    assert weights.device.type == "cuda"
+    assert weights.device.type == DEVICE.type
     assert not weights.requires_grad
     assert weights.mean().item() == pytest.approx(1.0, abs=1e-6)
 
