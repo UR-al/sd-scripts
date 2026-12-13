@@ -4,7 +4,6 @@ import math
 import os
 from typing import Dict, List, Optional, Tuple, Type, Union
 from diffusers import AutoencoderKL
-import einops
 from transformers import CLIPTextModel
 import numpy as np
 import torch
@@ -12,6 +11,7 @@ import torch.nn.functional as F
 import re
 from library.utils import setup_logging
 from networks.ramtorch_utils import transfer_ramtensor_to_device
+from networks import oft_utils
 from networks.network_base import _tag_all_network_params
 
 setup_logging()
@@ -54,10 +54,12 @@ class OFTModule(torch.nn.Module):
         if self.is_ramtorch_org:
             logger.info(f"RamTorch module detected: {oft_name}")
 
+        if not isinstance(dim, int) or dim <= 0:
+            raise ValueError('OFT block count must be a positive integer')
         self.num_blocks = dim
 
-        if type(alpha) == torch.Tensor:
-            alpha = alpha.detach().numpy()
+        alpha = oft_utils.checked_alpha(alpha)
+        self.register_load_state_dict_post_hook(oft_utils.sync_constraint)
         self.register_buffer("alpha", torch.tensor(alpha))
 
         # No conv2d in FLUX
@@ -74,14 +76,15 @@ class OFTModule(torch.nn.Module):
 
         # assert all dim is divisible by num_blocks
         for split_dim in self.split_dims:
-            assert split_dim % self.num_blocks == 0, "split_dim must be divisible by num_blocks"
+            if split_dim <= 0 or split_dim % self.num_blocks:
+                raise ValueError("Each OFT output split must be positive and divisible by the block count")
 
         self.constraint = [alpha * split_dim for split_dim in self.split_dims]
         self.block_size = [split_dim // self.num_blocks for split_dim in self.split_dims]
         self.oft_blocks = torch.nn.ParameterList(
             [torch.nn.Parameter(torch.zeros(self.num_blocks, block_size, block_size)) for block_size in self.block_size]
         )
-        self.I = [torch.eye(block_size).unsqueeze(0).repeat(self.num_blocks, 1, 1) for block_size in self.block_size]
+        self.I = [torch.eye(block_size).unsqueeze(0) for block_size in self.block_size]
 
         self.shape = org_module.weight.shape
         self.multiplier = multiplier
@@ -91,33 +94,16 @@ class OFTModule(torch.nn.Module):
         self.org_forward = self.org_module[0].forward
         self.org_module[0].forward = self.forward
 
-        # Setup RamTorch device handling
-        if getattr(self, "is_ramtorch_org", False):
-            # Move LoRA parameters to GPU
-            self.oft_blocks.to(torch.cuda.current_device())
-            self.org_module.cpu()
+        if self.is_ramtorch_org:
+            self.to(torch.cuda.current_device())
+            self.org_module[0].cpu()
 
     def get_weight(self, multiplier=None):
-        if multiplier is None:
-            multiplier = self.multiplier
-
+        strength = self.multiplier if multiplier is None else multiplier
         if self.I[0].device != self.oft_blocks[0].device:
-            self.I = [I.to(self.oft_blocks[0].device) for I in self.I]
-
-        block_R_weighted_list = []
-        for i in range(len(self.oft_blocks)):
-            block_Q = self.oft_blocks[i] - self.oft_blocks[i].transpose(1, 2)
-            norm_Q = torch.norm(block_Q.flatten())
-            new_norm_Q = torch.clamp(norm_Q, max=self.constraint[i])
-            block_Q = block_Q * ((new_norm_Q + 1e-8) / (norm_Q + 1e-8))
-
-            I = self.I[i]
-            block_R = torch.matmul(I + block_Q, (I - block_Q).float().inverse())
-            block_R_weighted = self.multiplier * (block_R - I) + I
-
-            block_R_weighted_list.append(block_R_weighted)
-
-        return block_R_weighted_list
+            self.I = [identity.to(self.oft_blocks[0].device) for identity in self.I]
+        return [oft_utils.rotation(block, cap, strength, identity)
+                for block, cap, identity in zip(self.oft_blocks, self.constraint, self.I)]
 
     def forward(self, x, scale=None):
         if self.multiplier == 0.0:
@@ -128,7 +114,7 @@ class OFTModule(torch.nn.Module):
 
         R = self.get_weight()
         W = transfer_ramtensor_to_device(org_module.weight, x.device).to(dtype=torch.float32, non_blocking=True)
-        B = transfer_ramtensor_to_device(org_module.bias, x.device).to(dtype=torch.float32, non_blocking=True)
+        B = transfer_ramtensor_to_device(org_module.bias, x.device) if org_module.bias is not None else None
 
         # split W to match R
         results = []
@@ -137,14 +123,9 @@ class OFTModule(torch.nn.Module):
             d1 = d2
             d2 += self.split_dims[i]
 
-            W1 = W[d1:d2]
-            W_reshaped = einops.rearrange(W1, "(k n) m -> k n m", k=self.num_blocks, n=self.block_size[i])
-            RW_1 = torch.einsum("k n m, k n p -> k m p", R[i], W_reshaped)
-            RW_1 = einops.rearrange(RW_1, "k m p -> (k m) p")
-
-            B1 = B[d1:d2]
-            result = F.linear(x, RW_1.to(org_dtype), B1.to(org_dtype))
-            results.append(result)
+            rotated = oft_utils.rotate_weight(W[d1:d2], R[i])
+            bias = B[d1:d2].to(org_dtype) if B is not None else None
+            results.append(F.linear(x, rotated.to(org_dtype), bias))
 
         result = torch.cat(results, dim=-1)
         return result
@@ -174,33 +155,12 @@ class OFTInfModule(OFTModule):
             return self.org_forward(x)
         return super().forward(x, scale)
 
+    @torch.no_grad()
     def merge_to(self, multiplier=None):
-        # get org weight
-        org_sd = self.org_module[0].state_dict()
-        W = org_sd["weight"].to(torch.float32)
-        R = self.get_weight(multiplier).to(torch.float32)
-
-        d2 = 0
-        W_list = []
-        for i in range(len(self.oft_blocks)):
-            d1 = d2
-            d2 += self.split_dims[i]
-
-            W1 = W[d1:d2]
-            W_reshaped = einops.rearrange(W1, "(k n) m -> k n m", k=self.num_blocks, n=self.block_size[i])
-            W1 = torch.einsum("k n m, k n p -> k m p", R[i], W_reshaped)
-            W1 = einops.rearrange(W1, "k m p -> (k m) p")
-
-            W_list.append(W1)
-
-        W = torch.cat(W_list, dim=-1)
-
-        # convert back to original dtype
-        W = W.to(org_sd["weight"].dtype)
-
-        # set weight to org_module
-        org_sd["weight"] = W
-        self.org_module[0].load_state_dict(org_sd)
+        weight = self.org_module[0].weight
+        rotations = self.get_weight(multiplier)
+        for part, transform in zip(weight.split(self.split_dims, dim=0), rotations):
+            part.copy_(oft_utils.rotate_weight(part, transform))
 
 
 def create_network(
@@ -226,13 +186,7 @@ def create_network(
             " / network_alphaが大きすぎるようです(>=1, デフォルト値が大きすぎる可能性があります)。1e-3のような小さな値を推奨"
         )
 
-    # attn only or all linear (FFN) layers
-    enable_all_linear = kwargs.get("enable_all_linear", None)
-    # enable_conv = kwargs.get("enable_conv", None)
-    if enable_all_linear is not None:
-        enable_all_linear = bool(enable_all_linear)
-    # if enable_conv is not None:
-    #     enable_conv = bool(enable_conv)
+    enable_all_linear = oft_utils.flag(kwargs.get("enable_all_linear"))
 
     network = OFTNetwork(
         text_encoder,
@@ -254,7 +208,7 @@ def create_network_from_weights(multiplier, file, vae, text_encoder, unet, weigh
 
             weights_sd = load_file(file)
         else:
-            weights_sd = torch.load(file, map_location="cpu")
+            weights_sd = torch.load(file, map_location="cpu", weights_only=True)
 
     # check dim, alpha and if weights have for conv2d
     dim = None
@@ -264,12 +218,10 @@ def create_network_from_weights(multiplier, file, vae, text_encoder, unet, weigh
         if name.endswith(".alpha"):
             if alpha is None:
                 alpha = param.item()
-        elif "qkv" in name:
-            continue  # ignore qkv
-        else:
+        elif ".oft_blocks." in name:
             if dim is None:
                 dim = param.size()[0]
-            if all_linear is None and "_mlp" in name:
+            if all_linear is None and ("_mlp" in name or "_single_blocks_" in name or "_linear1." in name):
                 all_linear = True
         if dim is not None and alpha is not None and all_linear is not None:
             break
@@ -334,9 +286,10 @@ class OFTNetwork(torch.nn.Module):
                             # logger.info(oft_name)
 
                             if "double" in oft_name and "qkv" in oft_name:
-                                split_dims = [3072] * 3
+                                split_dims = [child_module.out_features // 3] * 3
                             elif "single" in oft_name and "linear1" in oft_name:
-                                split_dims = [3072] * 3 + [12288]
+                                hidden = child_module.in_features
+                                split_dims = [hidden] * 3 + [child_module.out_features - 3 * hidden]
                             else:
                                 split_dims = None
 
@@ -370,7 +323,7 @@ class OFTNetwork(torch.nn.Module):
 
             weights_sd = load_file(file)
         else:
-            weights_sd = torch.load(file, map_location="cpu")
+            weights_sd = torch.load(file, map_location="cpu", weights_only=True)
 
         info = self.load_state_dict(weights_sd, False)
         return info
@@ -390,13 +343,7 @@ class OFTNetwork(torch.nn.Module):
     def merge_to(self, text_encoder, unet, weights_sd, dtype, device):
         logger.info("enable OFT for U-Net")
 
-        for oft in self.unet_ofts:
-            sd_for_lora = {}
-            for key in weights_sd.keys():
-                if key.startswith(oft.oft_name):
-                    sd_for_lora[key[len(oft.oft_name) + 1 :]] = weights_sd[key]
-            oft.load_state_dict(sd_for_lora, False)
-            oft.merge_to()
+        oft_utils.merge_modules(self.unet_ofts, weights_sd)
 
         logger.info(f"weights are merged")
 

@@ -3,7 +3,6 @@ import math
 import argparse
 import os
 import time
-import concurrent.futures
 import torch
 from safetensors.torch import load_file, save_file
 from tqdm import tqdm
@@ -11,6 +10,7 @@ from library import sai_model_spec, sdxl_model_util, train_util
 import library.model_util as model_util
 import lora
 import oft
+from networks import oft_utils
 from svd_merge_lora import format_lbws, get_lbw_block_index, LAYER26
 from library.utils import lora_tensor_dtype, setup_logging
 
@@ -25,7 +25,7 @@ def load_state_dict(file_name, dtype):
         sd = load_file(file_name)
         metadata = train_util.load_metadata_from_safetensors(file_name)
     else:
-        sd = torch.load(file_name, map_location="cpu")
+        sd = torch.load(file_name, map_location="cpu", weights_only=True)
         metadata = {}
 
     for key in list(sd.keys()):
@@ -43,14 +43,22 @@ def save_to_file(file_name, model, metadata):
 
 
 def detect_method_from_training_model(models, dtype):
+    from safetensors import safe_open
+    methods = set()
     for model in models:
-        # TODO It is better to use key names to detect the method
-        lora_sd, _ = load_state_dict(model, dtype)
-        for key in tqdm(lora_sd.keys()):
-            if "lora_up" in key or "lora_down" in key:
-                return "LoRA"
-            elif "oft_blocks" in key:
-                return "OFT"
+        if os.path.splitext(model)[1] == ".safetensors":
+            with safe_open(model, framework="pt", device="cpu") as archive:
+                keys = archive.keys()
+        else:
+            keys = load_state_dict(model, dtype)[0].keys()
+        has_lora = any("lora_up" in key or "lora_down" in key for key in keys)
+        has_oft = any(key.endswith(".oft_blocks") for key in keys)
+        if has_lora == has_oft:
+            raise ValueError("Expected SDXL LoRA or OFT weights")
+        methods.add("LoRA" if has_lora else "OFT")
+    if len(methods) != 1:
+        raise ValueError("Supply LoRA models or OFT models of the same type")
+    return methods.pop()
 
 
 def merge_to_sd_model(text_encoder1, text_encoder2, unet, models, ratios, lbws, merge_dtype):
@@ -159,79 +167,34 @@ def merge_to_sd_model(text_encoder1, text_encoder2, unet, models, ratios, lbws, 
                     module.weight = torch.nn.Parameter(weight)
 
         elif method == "OFT":
-
-            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-            for key in tqdm(lora_sd.keys()):
-                if "oft_blocks" in key:
-                    oft_blocks = lora_sd[key]
-                    dim = oft_blocks.shape[0]
-                    break
-            for key in tqdm(lora_sd.keys()):
-                if "alpha" in key:
-                    oft_blocks = lora_sd[key]
-                    alpha = oft_blocks.item()
-                    break
-
-            def merge_to(key):
-                if "alpha" in key:
-                    return
-
-                # find original module for this OFT
-                module_name = ".".join(key.split(".")[:-1])
-                if module_name not in name_to_module:
+            pending = []
+            for key, blocks in lora_sd.items():
+                if not key.endswith(".oft_blocks"):
+                    continue
+                name = key.removesuffix(".oft_blocks")
+                module = name_to_module.get(name)
+                if module is None:
                     logger.info(f"no module found for OFT weight: {key}")
-                    return
-                module = name_to_module[module_name]
-
-                # logger.info(f"apply {key} to {module}")
-
-                oft_blocks = lora_sd[key]
-
-                if isinstance(module, torch.nn.Linear):
-                    out_dim = module.out_features
-                elif isinstance(module, torch.nn.Conv2d):
-                    out_dim = module.out_channels
-
-                num_blocks = dim
-                block_size = out_dim // dim
-                constraint = (0 if alpha is None else alpha) * out_dim
-
-                multiplier = 1
+                    continue
+                count = module.weight.shape[0]
+                if (blocks.ndim != 3 or blocks.shape[1] != blocks.shape[2]
+                        or blocks.shape[0] * blocks.shape[1] != count):
+                    raise ValueError(f"Incompatible OFT shape for {name}")
+                alpha = oft_utils.checked_alpha(lora_sd.get(name + ".alpha"))
+                multiplier = ratio
                 if lbw:
-                    index = get_lbw_block_index(key, False)
-                    is_lbw_target = index in LBW_TARGET_IDX
-                    if is_lbw_target:
+                    index = get_lbw_block_index(key.replace("oft_unet_", "lora_unet_", 1), True)
+                    if index in LBW_TARGET_IDX:
                         multiplier *= lbw_weights[index]
-
-                block_Q = oft_blocks - oft_blocks.transpose(1, 2)
-                norm_Q = torch.norm(block_Q.flatten())
-                new_norm_Q = torch.clamp(norm_Q, max=constraint)
-                block_Q = block_Q * ((new_norm_Q + 1e-8) / (norm_Q + 1e-8))
-                I = torch.eye(block_size, device=oft_blocks.device).unsqueeze(0).repeat(num_blocks, 1, 1)
-                block_R = torch.matmul(I + block_Q, (I - block_Q).inverse())
-                block_R_weighted = multiplier * block_R + (1 - multiplier) * I
-                R = torch.block_diag(*block_R_weighted)
-
-                # get org weight
-                org_sd = module.state_dict()
-                org_weight = org_sd["weight"].to(device)
-
-                R = R.to(org_weight.device, dtype=org_weight.dtype)
-
-                if org_weight.dim() == 4:
-                    weight = torch.einsum("oihw, op -> pihw", org_weight, R)
-                else:
-                    weight = torch.einsum("oi, op -> pi", org_weight, R)
-
-                weight = weight.contiguous()  # Make Tensor contiguous; required due to ThreadPoolExecutor
-
-                module.weight = torch.nn.Parameter(weight)
-
-            # TODO multi-threading may cause OOM on CPU if cpu_count is too high and RAM is not enough
-            max_workers = 1 if device.type != "cpu" else None  # avoid OOM on GPU
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-                list(tqdm(executor.map(merge_to, lora_sd.keys()), total=len(lora_sd.keys())))
+                pending.append((module.weight, blocks, alpha * count, multiplier))
+            if not pending:
+                raise ValueError("No OFT weights matched the SDXL U-Net")
+            # The base can remain on the CPU. Never allocate a dense output-by-output matrix.
+            with torch.no_grad():
+                for weight, blocks, constraint, multiplier in tqdm(pending):
+                    if multiplier:
+                        rotation = oft_utils.rotation(blocks.to(weight.device), constraint, multiplier)
+                        weight.copy_(oft_utils.rotate_weight(weight, rotation))
 
 
 def merge_lora_models(models, ratios, lbws, merge_dtype, concat=False, shuffle=False):
