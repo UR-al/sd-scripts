@@ -21,7 +21,7 @@ Coverage:
   - Tuple-arity regression: sd3/lumina/hunyuan return a 5-tuple (noise) so the base
     process_batch unpack at train_network.py:945 does not break
 
-All tensors run on CUDA (assumed available).
+Use CUDA when visible and CPU otherwise.
 """
 
 import argparse
@@ -49,7 +49,7 @@ from library.hf_token_loss import (
     hf_apply_term,
 )
 
-DEVICE = torch.device("cuda")
+from tests._math_device import DEVICE
 B, C, H, W = 4, 8, 16, 16  # 16x16 latents: patch 2 -> N=64, patch 4 -> N=16
 
 
@@ -210,9 +210,10 @@ class TestWeights:
 
     def test_rng_neutrality(self):
         clean = torch.randn(2, 4, 16, 16, device=DEVICE, dtype=torch.float64)
-        state_before = torch.cuda.get_rng_state()
+        get_state = torch.cuda.get_rng_state if DEVICE.type == "cuda" else torch.get_rng_state
+        state_before = get_state()
         _ = hf_token_weights(clean, patch=2, exponent=1.5)
-        state_after = torch.cuda.get_rng_state()
+        state_after = get_state()
         assert torch.equal(state_before, state_after), (
             "HF weight computation must not draw from the global RNG"
         )

@@ -18,7 +18,8 @@ from library import edm2_loss, edm2_loss_utils
 from library.custom_train_functions import prepare_scheduler_for_custom_training
 from library.sd3_train_utils import FlowMatchEulerDiscreteScheduler
 
-DEVICE = "cuda"
+from tests._math_device import COMPILE_OPTIONS, DEVICE
+
 NUM_TRAIN_TIMESTEPS = 1000
 
 
@@ -288,7 +289,7 @@ class TestTorchCompileCompatibility:
 
     def test_compiled_forward_matches_eager(self, flow_scheduler):
         model = edm2_loss.AdaptiveLossWeightMLP(flow_scheduler, device=DEVICE)
-        compiled = torch.compile(model)
+        compiled = torch.compile(model, **COMPILE_OPTIONS)
         loss = torch.rand(16, device=DEVICE) + 0.5
         for timesteps in (
             torch.rand(16, device=DEVICE),  # sigmas in [0, 1]
@@ -327,5 +328,5 @@ class TestTorchCompileCompatibility:
             f"Graph breaks through accelerate fp32 wrapper: {explanation}"
         )
         # And the compiled result must match eager execution
-        compiled = torch.compile(accelerate_wrapped_forward)
+        compiled = torch.compile(accelerate_wrapped_forward, **COMPILE_OPTIONS)
         torch.testing.assert_close(compiled(loss, timesteps), accelerate_wrapped_forward(loss, timesteps))

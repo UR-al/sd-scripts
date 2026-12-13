@@ -10,18 +10,20 @@ of (512, 512) for SD1.5).
 
 import torch
 
+from tests._math_device import DEVICE
+
 from library.train_util import target_size_from_latents
 
 VAE_SCALE = 8
 
 
 def _latent(bucket_wh, channels, ndim):
-    """Latent for a bucket (W, H) with the given channel count, on CUDA."""
+    """Latent for a bucket (W, H) with the given channel count on the test device."""
     bucket_w, bucket_h = bucket_wh
     h_lat, w_lat = bucket_h // VAE_SCALE, bucket_w // VAE_SCALE
     if ndim == 4:
-        return torch.zeros(2, channels, h_lat, w_lat, device="cuda")
-    return torch.zeros(2, channels, 1, h_lat, w_lat, device="cuda")
+        return torch.zeros(2, channels, h_lat, w_lat, device=DEVICE)
+    return torch.zeros(2, channels, 1, h_lat, w_lat, device=DEVICE)
 
 
 def _target_sizes_hw(target_size):

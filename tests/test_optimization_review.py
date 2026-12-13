@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import train_network
 import anima_train_network
 
-DEVICE = torch.device("cuda")  # workspace assumes CUDA availability
+from tests._math_device import DEVICE
 
 
 class _FakeAccelerator:

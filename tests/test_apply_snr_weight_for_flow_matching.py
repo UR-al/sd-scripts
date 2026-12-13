@@ -13,6 +13,8 @@ import math
 import pytest
 import torch
 
+from tests._math_device import DEVICE
+
 from library.custom_train_functions import apply_snr_weight_for_flow_matching
 
 
@@ -37,36 +39,36 @@ class TestShapeAndDtype:
 
     def test_output_shape_matches_loss(self):
         """Output should have same shape as input loss."""
-        loss = torch.randn(4, 8, 16, 16, device="cuda", dtype=torch.float32)
-        sigmas = torch.rand(4, 1, 1, 1, device="cuda", dtype=torch.float32)
+        loss = torch.randn(4, 8, 16, 16, device=DEVICE, dtype=torch.float32)
+        sigmas = torch.rand(4, 1, 1, 1, device=DEVICE, dtype=torch.float32)
         result = apply_snr_weight_for_flow_matching(loss, sigmas, gamma=5.0)
         assert result.shape == loss.shape
 
     def test_output_dtype_matches_loss(self):
         """Output dtype should match the loss dtype (float64 case)."""
-        loss = torch.randn(2, 4, 8, 8, device="cuda", dtype=torch.float64)
-        sigmas = torch.rand(2, 1, 1, 1, device="cuda", dtype=torch.float32)
+        loss = torch.randn(2, 4, 8, 8, device=DEVICE, dtype=torch.float64)
+        sigmas = torch.rand(2, 1, 1, 1, device=DEVICE, dtype=torch.float32)
         result = apply_snr_weight_for_flow_matching(loss, sigmas, gamma=5.0)
         assert result.dtype == torch.float64
 
     def test_1d_sigmas_with_1d_loss(self):
         """Sigmas as (B,) should broadcast with loss (B,) — the post_process_loss path."""
-        loss = torch.ones(3, device="cuda", dtype=torch.float32)
-        sigmas = torch.tensor([0.1, 0.5, 0.9], device="cuda", dtype=torch.float32)
+        loss = torch.ones(3, device=DEVICE, dtype=torch.float32)
+        sigmas = torch.tensor([0.1, 0.5, 0.9], device=DEVICE, dtype=torch.float32)
         result = apply_snr_weight_for_flow_matching(loss, sigmas, gamma=5.0)
         assert result.shape == loss.shape
 
     def test_4d_sigmas_broadcast_with_4d_loss(self):
         """Sigmas as (B, 1, 1, 1) should broadcast with loss (B, C, H, W)."""
-        loss = torch.ones(3, 4, 8, 8, device="cuda", dtype=torch.float32)
-        sigmas = torch.tensor([0.1, 0.5, 0.9], device="cuda", dtype=torch.float32).view(-1, 1, 1, 1)
+        loss = torch.ones(3, 4, 8, 8, device=DEVICE, dtype=torch.float32)
+        sigmas = torch.tensor([0.1, 0.5, 0.9], device=DEVICE, dtype=torch.float32).view(-1, 1, 1, 1)
         result = apply_snr_weight_for_flow_matching(loss, sigmas, gamma=5.0)
         assert result.shape == loss.shape
 
     def test_scalar_loss(self):
         """Should work with scalar-like loss tensors."""
-        loss = torch.tensor([1.0], device="cuda", dtype=torch.float32)
-        sigmas = torch.tensor([0.5], device="cuda", dtype=torch.float32)
+        loss = torch.tensor([1.0], device=DEVICE, dtype=torch.float32)
+        sigmas = torch.tensor([0.5], device=DEVICE, dtype=torch.float32)
         result = apply_snr_weight_for_flow_matching(loss, sigmas, gamma=5.0)
         assert result.shape == (1,)
 
@@ -82,8 +84,8 @@ class TestNumericalCorrectness:
     def test_weight_matches_formula(self, sigma_val):
         """Weight at each sigma should match the reference formula."""
         gamma = 5.0
-        loss = torch.ones(1, device="cuda", dtype=torch.float64)
-        sigmas = torch.tensor([sigma_val], device="cuda", dtype=torch.float64)
+        loss = torch.ones(1, device=DEVICE, dtype=torch.float64)
+        sigmas = torch.tensor([sigma_val], device=DEVICE, dtype=torch.float64)
         result = apply_snr_weight_for_flow_matching(loss, sigmas, gamma=gamma)
         expected = _expected_weight(sigma_val, gamma)
         torch.testing.assert_close(result.cpu(), torch.tensor([expected], dtype=torch.float64), rtol=1e-6, atol=1e-8)
@@ -92,8 +94,8 @@ class TestNumericalCorrectness:
     def test_weight_with_different_gamma(self, gamma_val):
         """Weight should respect gamma parameter."""
         sigma_val = 0.1  # high SNR
-        loss = torch.ones(1, device="cuda", dtype=torch.float64)
-        sigmas = torch.tensor([sigma_val], device="cuda", dtype=torch.float64)
+        loss = torch.ones(1, device=DEVICE, dtype=torch.float64)
+        sigmas = torch.tensor([sigma_val], device=DEVICE, dtype=torch.float64)
         result = apply_snr_weight_for_flow_matching(loss, sigmas, gamma=gamma_val)
         expected = _expected_weight(sigma_val, gamma_val)
         torch.testing.assert_close(result.cpu(), torch.tensor([expected], dtype=torch.float64), rtol=1e-6, atol=1e-8)
@@ -102,8 +104,8 @@ class TestNumericalCorrectness:
         """Each element in the batch should be weighted independently."""
         gamma = 5.0
         sigma_vals = [0.05, 0.3, 0.5, 0.8]
-        loss = torch.ones(4, 2, 4, 4, device="cuda", dtype=torch.float64)
-        sigmas = torch.tensor(sigma_vals, device="cuda", dtype=torch.float64).view(-1, 1, 1, 1)
+        loss = torch.ones(4, 2, 4, 4, device=DEVICE, dtype=torch.float64)
+        sigmas = torch.tensor(sigma_vals, device=DEVICE, dtype=torch.float64).view(-1, 1, 1, 1)
         result = apply_snr_weight_for_flow_matching(loss, sigmas, gamma=gamma)
         for i, sv in enumerate(sigma_vals):
             expected = _expected_weight(sv, gamma)
@@ -120,30 +122,30 @@ class TestEdgeCases:
 
     def test_sigma_near_zero_clamped(self):
         """Sigma near 0 should be clamped to avoid division by zero."""
-        loss = torch.ones(1, device="cuda", dtype=torch.float64)
-        sigmas = torch.tensor([1e-10], device="cuda", dtype=torch.float64)
+        loss = torch.ones(1, device=DEVICE, dtype=torch.float64)
+        sigmas = torch.tensor([1e-10], device=DEVICE, dtype=torch.float64)
         # Should not raise or produce NaN/Inf
         result = apply_snr_weight_for_flow_matching(loss, sigmas, gamma=5.0)
         assert torch.isfinite(result).all()
 
     def test_sigma_exactly_zero_clamped(self):
         """Sigma = 0 should be clamped and produce finite result."""
-        loss = torch.ones(1, device="cuda", dtype=torch.float64)
-        sigmas = torch.tensor([0.0], device="cuda", dtype=torch.float64)
+        loss = torch.ones(1, device=DEVICE, dtype=torch.float64)
+        sigmas = torch.tensor([0.0], device=DEVICE, dtype=torch.float64)
         result = apply_snr_weight_for_flow_matching(loss, sigmas, gamma=5.0)
         assert torch.isfinite(result).all()
 
     def test_sigma_one_gives_zero_weight(self):
         """At σ=1 (pure noise), SNR=0, weight=0/(0+1)=0."""
-        loss = torch.tensor([10.0], device="cuda", dtype=torch.float64)
-        sigmas = torch.tensor([1.0], device="cuda", dtype=torch.float64)
+        loss = torch.tensor([10.0], device=DEVICE, dtype=torch.float64)
+        sigmas = torch.tensor([1.0], device=DEVICE, dtype=torch.float64)
         result = apply_snr_weight_for_flow_matching(loss, sigmas, gamma=5.0)
         torch.testing.assert_close(result.cpu(), torch.tensor([0.0], dtype=torch.float64), rtol=1e-6, atol=1e-8)
 
     def test_sigma_half_snr_one(self):
         """At σ=0.5, SNR=1, weight = min(1, γ)/(1+1) = 0.5 (for γ≥1)."""
-        loss = torch.tensor([2.0], device="cuda", dtype=torch.float64)
-        sigmas = torch.tensor([0.5], device="cuda", dtype=torch.float64)
+        loss = torch.tensor([2.0], device=DEVICE, dtype=torch.float64)
+        sigmas = torch.tensor([0.5], device=DEVICE, dtype=torch.float64)
         result = apply_snr_weight_for_flow_matching(loss, sigmas, gamma=5.0)
         expected_weight = 1.0 / 2.0  # SNR=1, min(1,5)=1, 1/(1+1)=0.5
         torch.testing.assert_close(
@@ -158,8 +160,8 @@ class TestEdgeCases:
         With γ=5:    weight = 5/(9801+1) ≈ 0.00051
         """
         gamma = 5.0
-        loss = torch.tensor([1.0], device="cuda", dtype=torch.float64)
-        sigmas = torch.tensor([0.01], device="cuda", dtype=torch.float64)
+        loss = torch.tensor([1.0], device=DEVICE, dtype=torch.float64)
+        sigmas = torch.tensor([0.01], device=DEVICE, dtype=torch.float64)
         result = apply_snr_weight_for_flow_matching(loss, sigmas, gamma=gamma)
         expected = _expected_weight(0.01, gamma)
         torch.testing.assert_close(result.cpu(), torch.tensor([expected], dtype=torch.float64), rtol=1e-6, atol=1e-8)
@@ -206,8 +208,8 @@ class TestQualitativeBehavior:
     def test_weight_bounded_by_gamma(self):
         """Weight should never exceed gamma / (SNR + 1) which is ≤ gamma."""
         gamma = 5.0
-        loss = torch.ones(100, device="cuda", dtype=torch.float64)
-        sigmas = torch.rand(100, device="cuda", dtype=torch.float64).clamp(min=0.001, max=0.999)
+        loss = torch.ones(100, device=DEVICE, dtype=torch.float64)
+        sigmas = torch.rand(100, device=DEVICE, dtype=torch.float64).clamp(min=0.001, max=0.999)
         result = apply_snr_weight_for_flow_matching(loss, sigmas, gamma=gamma)
         # All weights should be finite and non-negative
         assert (result >= 0).all()
@@ -223,8 +225,8 @@ class TestGradientFlow:
 
     def test_gradients_flow_through_loss(self):
         """Gradients should propagate through the weighted loss."""
-        loss = torch.randn(2, 4, 8, 8, device="cuda", dtype=torch.float64, requires_grad=True)
-        sigmas = torch.tensor([0.3, 0.7], device="cuda", dtype=torch.float64).view(-1, 1, 1, 1)
+        loss = torch.randn(2, 4, 8, 8, device=DEVICE, dtype=torch.float64, requires_grad=True)
+        sigmas = torch.tensor([0.3, 0.7], device=DEVICE, dtype=torch.float64).view(-1, 1, 1, 1)
         result = apply_snr_weight_for_flow_matching(loss, sigmas, gamma=5.0)
         result.sum().backward()
         assert loss.grad is not None

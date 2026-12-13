@@ -12,7 +12,7 @@ This module verifies, for every model type that sets `_hf_noisy_latents`:
   - Source: the assignment in each trainer file is guarded by `self.hf_scale > 0.0`
     (regression guard against the guard being silently dropped).
 
-All tensors run on CUDA (assumed available).
+Use CUDA when visible and CPU otherwise.
 """
 
 import contextlib
@@ -23,7 +23,7 @@ import pytest
 import torch
 
 
-DEVICE = torch.device("cuda")
+from tests._math_device import DEVICE
 
 
 # ──────────────────────────────────────────────

@@ -10,6 +10,8 @@ Verifies that:
 import math
 import pytest
 import torch
+
+from tests._math_device import DEVICE
 from unittest.mock import MagicMock
 
 from library.custom_train_functions import (
@@ -76,8 +78,8 @@ class TestFlowMatchingSoftWeight:
     def test_soft_produces_different_result_than_hard(self):
         """soft=True and soft=False should produce different weights (except at trivial points)."""
         gamma = 5.0
-        loss = torch.ones(1, device="cuda", dtype=torch.float64)
-        sigmas = torch.tensor([0.3], device="cuda", dtype=torch.float64)
+        loss = torch.ones(1, device=DEVICE, dtype=torch.float64)
+        sigmas = torch.tensor([0.3], device=DEVICE, dtype=torch.float64)
         result_hard = apply_snr_weight_for_flow_matching(loss, sigmas, gamma=gamma, soft=False)
         result_soft = apply_snr_weight_for_flow_matching(loss, sigmas, gamma=gamma, soft=True)
         assert not torch.allclose(result_hard, result_soft), "soft and hard should differ at σ=0.3"
@@ -86,8 +88,8 @@ class TestFlowMatchingSoftWeight:
     def test_soft_weight_matches_formula(self, sigma_val):
         """Soft weight at each sigma should match the reference formula."""
         gamma = 5.0
-        loss = torch.ones(1, device="cuda", dtype=torch.float64)
-        sigmas = torch.tensor([sigma_val], device="cuda", dtype=torch.float64)
+        loss = torch.ones(1, device=DEVICE, dtype=torch.float64)
+        sigmas = torch.tensor([sigma_val], device=DEVICE, dtype=torch.float64)
         result = apply_snr_weight_for_flow_matching(loss, sigmas, gamma=gamma, soft=True)
         expected = _expected_soft_weight_flow(sigma_val, gamma)
         torch.testing.assert_close(
@@ -98,8 +100,8 @@ class TestFlowMatchingSoftWeight:
     def test_soft_weight_respects_gamma(self, gamma_val):
         """Soft weight should respect gamma parameter."""
         sigma_val = 0.1
-        loss = torch.ones(1, device="cuda", dtype=torch.float64)
-        sigmas = torch.tensor([sigma_val], device="cuda", dtype=torch.float64)
+        loss = torch.ones(1, device=DEVICE, dtype=torch.float64)
+        sigmas = torch.tensor([sigma_val], device=DEVICE, dtype=torch.float64)
         result = apply_snr_weight_for_flow_matching(loss, sigmas, gamma=gamma_val, soft=True)
         expected = _expected_soft_weight_flow(sigma_val, gamma_val)
         torch.testing.assert_close(
@@ -110,23 +112,23 @@ class TestFlowMatchingSoftWeight:
         """Default soft=False should produce hard Min-SNR weights."""
         gamma = 5.0
         sigma_val = 0.3
-        loss = torch.ones(1, device="cuda", dtype=torch.float64)
-        sigmas = torch.tensor([sigma_val], device="cuda", dtype=torch.float64)
+        loss = torch.ones(1, device=DEVICE, dtype=torch.float64)
+        sigmas = torch.tensor([sigma_val], device=DEVICE, dtype=torch.float64)
         result_default = apply_snr_weight_for_flow_matching(loss, sigmas, gamma=gamma)
         result_hard = apply_snr_weight_for_flow_matching(loss, sigmas, gamma=gamma, soft=False)
         torch.testing.assert_close(result_default, result_hard)
 
     def test_soft_sigma_one_gives_zero_weight(self):
         """At σ=1 (pure noise), SNR=0, soft weight = 0*γ/((0+γ)*(0+1)) = 0."""
-        loss = torch.tensor([10.0], device="cuda", dtype=torch.float64)
-        sigmas = torch.tensor([1.0], device="cuda", dtype=torch.float64)
+        loss = torch.tensor([10.0], device=DEVICE, dtype=torch.float64)
+        sigmas = torch.tensor([1.0], device=DEVICE, dtype=torch.float64)
         result = apply_snr_weight_for_flow_matching(loss, sigmas, gamma=5.0, soft=True)
         torch.testing.assert_close(result.cpu(), torch.tensor([0.0], dtype=torch.float64), rtol=1e-6, atol=1e-8)
 
     def test_soft_sigma_near_zero_clamped(self):
         """Sigma near 0 should be clamped — soft mode should still produce finite results."""
-        loss = torch.ones(1, device="cuda", dtype=torch.float64)
-        sigmas = torch.tensor([1e-10], device="cuda", dtype=torch.float64)
+        loss = torch.ones(1, device=DEVICE, dtype=torch.float64)
+        sigmas = torch.tensor([1e-10], device=DEVICE, dtype=torch.float64)
         result = apply_snr_weight_for_flow_matching(loss, sigmas, gamma=5.0, soft=True)
         assert torch.isfinite(result).all()
 
@@ -134,8 +136,8 @@ class TestFlowMatchingSoftWeight:
         """Each element in the batch should be weighted independently in soft mode."""
         gamma = 5.0
         sigma_vals = [0.05, 0.3, 0.5, 0.8]
-        loss = torch.ones(4, 2, 4, 4, device="cuda", dtype=torch.float64)
-        sigmas = torch.tensor(sigma_vals, device="cuda", dtype=torch.float64).view(-1, 1, 1, 1)
+        loss = torch.ones(4, 2, 4, 4, device=DEVICE, dtype=torch.float64)
+        sigmas = torch.tensor(sigma_vals, device=DEVICE, dtype=torch.float64).view(-1, 1, 1, 1)
         result = apply_snr_weight_for_flow_matching(loss, sigmas, gamma=gamma, soft=True)
         for i, sv in enumerate(sigma_vals):
             expected = _expected_soft_weight_flow(sv, gamma)
@@ -143,8 +145,8 @@ class TestFlowMatchingSoftWeight:
 
     def test_soft_gradients_flow_through(self):
         """Gradients should propagate through the soft-weighted loss."""
-        loss = torch.randn(2, 4, 8, 8, device="cuda", dtype=torch.float64, requires_grad=True)
-        sigmas = torch.tensor([0.3, 0.7], device="cuda", dtype=torch.float64).view(-1, 1, 1, 1)
+        loss = torch.randn(2, 4, 8, 8, device=DEVICE, dtype=torch.float64, requires_grad=True)
+        sigmas = torch.tensor([0.3, 0.7], device=DEVICE, dtype=torch.float64).view(-1, 1, 1, 1)
         result = apply_snr_weight_for_flow_matching(loss, sigmas, gamma=5.0, soft=True)
         result.sum().backward()
         assert loss.grad is not None
@@ -196,8 +198,8 @@ class TestDDPMSoftWeight:
         """soft=True should produce different results than soft=False for v-pred."""
         scheduler = self._make_scheduler_for_snr_values()
         gamma = 5.0
-        loss = torch.ones(1, device="cuda", dtype=torch.float64)
-        timesteps = torch.tensor([3], device="cuda")  # SNR=20.0
+        loss = torch.ones(1, device=DEVICE, dtype=torch.float64)
+        timesteps = torch.tensor([3], device=DEVICE)  # SNR=20.0
         result_hard = apply_snr_weight(loss, timesteps, scheduler, gamma, v_prediction=True, soft=False)
         result_soft = apply_snr_weight(loss, timesteps, scheduler, gamma, v_prediction=True, soft=True)
         assert not torch.allclose(result_hard, result_soft)
@@ -206,8 +208,8 @@ class TestDDPMSoftWeight:
         """soft=True should produce different results than soft=False for eps-pred."""
         scheduler = self._make_scheduler_for_snr_values()
         gamma = 5.0
-        loss = torch.ones(1, device="cuda", dtype=torch.float64)
-        timesteps = torch.tensor([3], device="cuda")  # SNR=20.0
+        loss = torch.ones(1, device=DEVICE, dtype=torch.float64)
+        timesteps = torch.tensor([3], device=DEVICE)  # SNR=20.0
         result_hard = apply_snr_weight(loss, timesteps, scheduler, gamma, v_prediction=False, soft=False)
         result_soft = apply_snr_weight(loss, timesteps, scheduler, gamma, v_prediction=False, soft=True)
         assert not torch.allclose(result_hard, result_soft)
@@ -217,8 +219,8 @@ class TestDDPMSoftWeight:
         """Soft weight for v-pred should match (snr * gamma) / ((snr + gamma) * (snr + 1))."""
         scheduler = self._make_scheduler_for_snr_values()
         gamma = 5.0
-        loss = torch.ones(1, device="cuda", dtype=torch.float64)
-        timesteps = torch.tensor([timestep_idx], device="cuda")
+        loss = torch.ones(1, device=DEVICE, dtype=torch.float64)
+        timesteps = torch.tensor([timestep_idx], device=DEVICE)
         result = apply_snr_weight(loss, timesteps, scheduler, gamma, v_prediction=True, soft=True)
         expected = _expected_soft_weight_ddpm_vpred(expected_snr, gamma)
         torch.testing.assert_close(
@@ -230,8 +232,8 @@ class TestDDPMSoftWeight:
         """Soft weight for eps-pred should match gamma / (snr + gamma)."""
         scheduler = self._make_scheduler_for_snr_values()
         gamma = 5.0
-        loss = torch.ones(1, device="cuda", dtype=torch.float64)
-        timesteps = torch.tensor([timestep_idx], device="cuda")
+        loss = torch.ones(1, device=DEVICE, dtype=torch.float64)
+        timesteps = torch.tensor([timestep_idx], device=DEVICE)
         result = apply_snr_weight(loss, timesteps, scheduler, gamma, v_prediction=False, soft=True)
         expected = _expected_soft_weight_ddpm_eps(expected_snr, gamma)
         torch.testing.assert_close(
@@ -242,8 +244,8 @@ class TestDDPMSoftWeight:
         """Default soft=False should produce hard Min-SNR weights."""
         scheduler = self._make_scheduler_for_snr_values()
         gamma = 5.0
-        loss = torch.ones(1, device="cuda", dtype=torch.float64)
-        timesteps = torch.tensor([3], device="cuda")
+        loss = torch.ones(1, device=DEVICE, dtype=torch.float64)
+        timesteps = torch.tensor([3], device=DEVICE)
         result_default = apply_snr_weight(loss, timesteps, scheduler, gamma, v_prediction=True)
         result_hard = apply_snr_weight(loss, timesteps, scheduler, gamma, v_prediction=True, soft=False)
         torch.testing.assert_close(result_default, result_hard)
@@ -253,8 +255,8 @@ class TestDDPMSoftWeight:
         scheduler = self._make_scheduler_for_snr_values()
         gamma = 5.0
         # Use timesteps [2, 5, 7] → SNR [50, 5, 1]
-        timesteps = torch.tensor([2, 5, 7], device="cuda")
-        loss = torch.ones(3, 4, 8, 8, device="cuda", dtype=torch.float64)
+        timesteps = torch.tensor([2, 5, 7], device=DEVICE)
+        loss = torch.ones(3, 4, 8, 8, device=DEVICE, dtype=torch.float64)
         result = apply_snr_weight(loss, timesteps, scheduler, gamma, v_prediction=True, soft=True)
         expected_snrs = [50.0, 5.0, 1.0]
         for i, snr in enumerate(expected_snrs):
@@ -268,8 +270,8 @@ class TestDDPMSoftWeight:
         scheduler = self._make_scheduler_for_snr_values()
         gamma = 5.0
         # 1D loss, but we want to verify unsqueeze loop works in soft mode
-        loss = torch.ones(2, 3, 4, 4, device="cuda", dtype=torch.float64)
-        timesteps = torch.tensor([3, 7], device="cuda")  # SNR=20, SNR=1
+        loss = torch.ones(2, 3, 4, 4, device=DEVICE, dtype=torch.float64)
+        timesteps = torch.tensor([3, 7], device=DEVICE)  # SNR=20, SNR=1
         result = apply_snr_weight(loss, timesteps, scheduler, gamma, v_prediction=True, soft=True)
         assert result.shape == loss.shape
 
