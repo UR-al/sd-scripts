@@ -386,6 +386,19 @@ class Counter:
 # ------------------------------------------------------------------------------------------------------ flags off / on
 
 
+@pytest.mark.parametrize("offload,padded", [(False, False), (True, False), (False, True)])
+def test_eager_backend_checkpoint_releases_autocast(monkeypatch, offload, padded):
+    from tests._autocast import assert_weight_cache_refreshes
+
+    # Padded compiled calls keep the regular checkpoint even with reuse enabled.
+    set_flags(monkeypatch, False, reuse=padded)
+    model, net, state = build(compiled=True, layers=1, exclude=(), backend="eager")
+    model.enable_gradient_checkpointing(cpu_offload=offload)
+    micro_step(model, net, batch(text=(5, 9) if padded else (6,)))
+    assert state.compiled_calls == 2
+    assert_weight_cache_refreshes()
+
+
 def test_flags_off_keep_the_plain_checkpoint(monkeypatch):
     """Both switches off (the defaults): every block hands the arguments it always did to torch.utils.checkpoint, the
     no-grad node is never built, attention gets neither a stash nor a stored output, lycoris_fast._CKPT_PASS is 0 in

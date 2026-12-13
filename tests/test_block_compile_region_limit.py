@@ -126,6 +126,46 @@ def test_compile_passes_a_per_region_limit(which, global_limit, requested, expec
         restore(model)
 
 
+@pytest.mark.parametrize("which", sorted(COMPILERS))
+@pytest.mark.parametrize("backend", ["inductor", "aot_eager", "eager"])
+def test_only_eager_fx_needs_full_checkpoint_recomputation(which, backend, monkeypatch):
+    from library import anima_models
+
+    # Record the checkpoint call without running the platform compiler.
+    monkeypatch.setattr(torch, "compile", lambda fn, **kwargs: fn)
+    monkeypatch.setattr(anima_models, "_CHECKPOINT_HAS_EARLY_STOP", True)
+    compile_fn, restore = COMPILERS[which]
+    model, block, _ = compile_fn(backend, 64)
+
+    def checkpoint_options():
+        return anima_models.checkpoint_block(block, lambda fn, **kw: kw, block._forward)
+
+    settings = {"use_reentrant": False}
+    try:
+        expected = dict(settings, early_stop=False) if backend == "eager" else settings
+        assert checkpoint_options() == expected
+    finally:
+        restore(model)
+    assert checkpoint_options() == settings
+
+
+def test_legacy_checkpoint_recompute_setting_is_scoped(monkeypatch):
+    from library import anima_models
+    from tests._autocast import assert_weight_cache_refreshes
+
+    monkeypatch.setattr(anima_models, "_CHECKPOINT_HAS_EARLY_STOP", False)
+    model, block, _ = _compile_anima("eager", 64)
+    try:
+        x = torch.randn(1, 4, 8, requires_grad=True)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            y = anima_models.checkpoint_block(block, anima_models.torch_checkpoint, block._forward, x)
+        y.float().sum().backward()
+        assert x.grad is not None
+        assert_weight_cache_refreshes()
+    finally:
+        bc.restore_blocks(model)
+
+
 def _graphs_in_a_fresh_thread(block, args_of, calls):
     """Call the compiled block with VARIANTS guard variants in a new thread (no config override of its own, like the
     autograd engine's). Returns the number of graphs dynamo compiled there, or the exception the thread raised."""

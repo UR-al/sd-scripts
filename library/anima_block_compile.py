@@ -341,6 +341,16 @@ def raise_recompile_limit(limit: int) -> int:
 REGION_RECOMPILE_LIMIT = "recompile_limit" in inspect.signature(torch.compile).parameters
 
 
+def needs_full_recompute(backend) -> bool:
+    """Eager FX graphs (also CompileCounter) enter autocast inside the graph.
+
+    A non-reentrant checkpoint can stop the graph after the last saved tensor,
+    before its autocast exit. AOTAutograd backends handle that scope at trace
+    time, so keep their normal early stop. Treat custom backends conservatively.
+    """
+    return backend == "eager" or callable(backend)
+
+
 def block_compile_kwargs(backend: str, mode: Optional[str], recompile_limit: int) -> Dict[str, Any]:
     """torch.compile arguments of the Block entries (compile_blocks, moss.block_compile.compile_moss_blocks).
 
@@ -503,6 +513,7 @@ def compile_blocks(
 
         wrapped.__name__ = f"compiled_{name}"
         wrapped.__wrapped__ = orig
+        wrapped._checkpoint_full_recompute = needs_full_recompute(backend)
         return wrapped
 
     for block in anima.blocks:

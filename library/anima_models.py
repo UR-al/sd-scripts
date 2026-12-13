@@ -2,6 +2,7 @@
 # Original code: NVIDIA CORPORATION & AFFILIATES, licensed under Apache-2.0
 
 import contextlib
+import inspect
 import math
 import re
 from collections import OrderedDict
@@ -16,6 +17,24 @@ from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
 from library import custom_offloading_utils, attention, lycoris_fast
 from library.elementwise_compile import ElementwiseChains
+
+
+_CHECKPOINT_HAS_EARLY_STOP = "early_stop" in inspect.signature(torch_checkpoint).parameters
+
+
+def checkpoint_block(block, checkpoint, function, *args):
+    """Finish an eager FX graph's autocast scope so cached weights expire between steps.
+
+    Check the block entry even when the call goes through an AdaLN or CPU-offload
+    wrapper. Only the non-reentrant checkpoint can interrupt recomputation.
+    """
+    if getattr(block._forward, "_checkpoint_full_recompute", False):
+        if _CHECKPOINT_HAS_EARLY_STOP:
+            return checkpoint(function, *args, use_reentrant=False, early_stop=False)
+        # Older torch only exposes the scoped setting during the original forward.
+        with torch.utils.checkpoint.set_checkpoint_early_stop(False):
+            return checkpoint(function, *args, use_reentrant=False)
+    return checkpoint(function, *args, use_reentrant=False)
 
 
 def to_device(x, device):
@@ -1303,7 +1322,9 @@ class Block(nn.Module):
                         return to_cpu(outputs)
                     return custom_forward
 
-                return torch_checkpoint(
+                return checkpoint_block(
+                    self,
+                    torch_checkpoint,
                     create_custom_forward(forward_fn),
                     x_B_T_H_W_D,
                     emb_B_T_D,
@@ -1314,7 +1335,6 @@ class Block(nn.Module):
                     adaln_lora_B_T_3D,
                     extra_per_block_pos_emb,
                     *mods,
-                    use_reentrant=False,
                 )
             elif CKPT_NOGRAD_MERGED and x_B_T_H_W_D.requires_grad:
                 # --anima_ckpt_nograd_merged: no offload, the first pass under no_grad (NoGradFirstPassCheckpointer)
@@ -1333,7 +1353,9 @@ class Block(nn.Module):
                 )
             else:
                 # Standard gradient checkpointing (no offload)
-                return torch_checkpoint(
+                return checkpoint_block(
+                    self,
+                    torch_checkpoint,
                     forward_fn,
                     x_B_T_H_W_D,
                     emb_B_T_D,
@@ -1344,7 +1366,6 @@ class Block(nn.Module):
                     adaln_lora_B_T_3D,
                     extra_per_block_pos_emb,
                     *mods,
-                    use_reentrant=False,
                 )
         else:
             return self._forward(

@@ -133,6 +133,7 @@ def compile_moss_blocks(
 
         wrapped.__name__ = "compiled__forward"
         wrapped.__wrapped__ = orig
+        wrapped._checkpoint_full_recompute = abc.needs_full_recompute(backend)
         return wrapped
 
     for block in model.layers:

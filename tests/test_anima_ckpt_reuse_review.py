@@ -181,6 +181,19 @@ def forward(unet, net, data, autocast_dtype, mark_text: bool = True):
         return unet(x, t, ctx, padding_mask=pad), ctx
 
 
+@pytest.mark.parametrize("offload,hoist", [(False, False), (True, False), (False, True)])
+def test_eager_backend_checkpoint_releases_autocast(monkeypatch, offload, hoist):
+    from tests._autocast import assert_weight_cache_refreshes
+
+    monkeypatch.setattr(anima_models, "ADALN_HOIST", hoist)
+    model, net, state = build_model(blocks=1, compiled=True, backend="eager")
+    model.enable_gradient_checkpointing(cpu_offload=offload)
+    y, _ = forward(model, net, micro_inputs(16, 3, True, torch.bfloat16), torch.bfloat16)
+    y.float().square().mean().backward()
+    assert state.compiled_calls == 2
+    assert_weight_cache_refreshes()
+
+
 def simulate(monkeypatch, flags, *, make_opt, invalidate=("hook", "trainer"), compiled=False, stream=True,
              dtype=torch.bfloat16, tiers=TIERS, accum=3, blocks=4, between=None, bypass_step_hooks=False, scaler=False,
              backend="aot_eager"):

@@ -331,7 +331,7 @@ class _CheckpointMixin:
                 def custom_forward(*inputs):
                     return to_cpu(func(*to_device(inputs, device)))
 
-                return torch_checkpoint(custom_forward, *args, use_reentrant=False)
+                return _ckpt.checkpoint_block(self, torch_checkpoint, custom_forward, *args)
             if ((_ckpt.CKPT_NOGRAD_MERGED or _ckpt.CKPT_REUSE_ATTN) and self._ckpt_nograd and args[0].requires_grad
                     and not self._ckpt_keeps_plain(args)):
                 # --moss_ckpt_nograd_merged / --moss_ckpt_reuse_attn: no offload, the first pass under no_grad
@@ -345,7 +345,7 @@ class _CheckpointMixin:
                     return _ckpt.nograd_checkpoint(function, self, *args)
                 if reuse:  # reuse-only: the node with nothing to cache; a block over the budget keeps the plain checkpoint
                     return _ckpt.nograd_checkpoint(self._forward_uncached(), _NO_CACHE, *args)
-            return torch_checkpoint(self._forward, *args, use_reentrant=False)
+            return _ckpt.checkpoint_block(self, torch_checkpoint, self._forward, *args)
         return self._forward(*args)
 
 
