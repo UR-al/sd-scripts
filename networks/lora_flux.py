@@ -356,10 +356,12 @@ class LoRAInfModule(LoRAModule):
         multiplier=1.0,
         lora_dim=4,
         alpha=1,
+        *,
+        split_dims=None,
         **kwargs,
     ):
         # no dropout for inference
-        super().__init__(lora_name, org_module, multiplier, lora_dim, alpha, split_dims=kwargs.get("split_dims"))
+        super().__init__(lora_name, org_module, multiplier, lora_dim, alpha, split_dims=split_dims)
 
         self.org_module_ref = [org_module]  # 後から参照できるように
         self.enabled = True
