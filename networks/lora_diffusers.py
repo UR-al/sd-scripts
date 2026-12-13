@@ -15,6 +15,7 @@ from library.device_utils import init_ipex, get_preferred_device
 init_ipex()
 
 from library.utils import setup_logging
+from networks import adapter_merge
 setup_logging()
 import logging
 logger = logging.getLogger(__name__)
@@ -155,7 +156,7 @@ class LoRAModule(torch.nn.Module):
             self.lora_up = torch.nn.Linear(self.lora_dim, out_dim, bias=False)
 
         if type(alpha) == torch.Tensor:
-            alpha = alpha.detach().float().numpy()  # without casting, bf16 causes error
+            alpha = float(alpha.detach())
         alpha = self.lora_dim if alpha is None or alpha == 0 else alpha
         self.scale = alpha / self.lora_dim
         self.register_buffer("alpha", torch.tensor(alpha))  # 勾配計算に含めない / not included in gradient calculation
@@ -201,7 +202,7 @@ class LoRAModule(torch.nn.Module):
         self.network = network
 
     # merge lora weight to org weight
-    def merge_to(self, multiplier=1.0):
+    def merge_to(self, multiplier=None):
         # get lora weight
         lora_weight = self.get_weight(multiplier)
 
@@ -215,7 +216,7 @@ class LoRAModule(torch.nn.Module):
         self.org_module[0].load_state_dict(org_sd)
 
     # restore org weight from lora weight
-    def restore_from(self, multiplier=1.0):
+    def restore_from(self, multiplier=None):
         # get lora weight
         lora_weight = self.get_weight(multiplier)
 
@@ -230,56 +231,14 @@ class LoRAModule(torch.nn.Module):
 
     # return lora weight
     def get_weight(self, multiplier=None):
-        if multiplier is None:
-            multiplier = self.multiplier
-
-        # get up/down weight from module
-        up_weight = self.lora_up.weight.to(torch.float)
-        down_weight = self.lora_down.weight.to(torch.float)
-
-        # pre-calculated weight
-        if len(down_weight.size()) == 2:
-            # linear
-            weight = self.multiplier * (up_weight @ down_weight) * self.scale
-        elif down_weight.size()[2:4] == (1, 1):
-            # conv2d 1x1
-            weight = (
-                self.multiplier
-                * (up_weight.squeeze(3).squeeze(2) @ down_weight.squeeze(3).squeeze(2)).unsqueeze(2).unsqueeze(3)
-                * self.scale
-            )
-        else:
-            # conv2d 3x3
-            conved = torch.nn.functional.conv2d(down_weight.permute(1, 0, 2, 3), up_weight).permute(1, 0, 2, 3)
-            weight = self.multiplier * conved * self.scale
-
-        return weight
+        return adapter_merge.projection_delta(self, multiplier)
 
 
-# Create network from weights for inference, weights are not loaded here
 def create_network_from_weights(
     text_encoder: Union[CLIPTextModel, List[CLIPTextModel]], unet: UNet2DConditionModel, weights_sd: Dict, multiplier: float = 1.0
 ):
     # get dim/alpha mapping
-    modules_dim = {}
-    modules_alpha = {}
-    for key, value in weights_sd.items():
-        if "." not in key:
-            continue
-
-        lora_name = key.split(".")[0]
-        if "alpha" in key:
-            modules_alpha[lora_name] = value
-        elif "lora_down" in key:
-            dim = value.size()[0]
-            modules_dim[lora_name] = dim
-            # logger.info(f"{lora_name} {value.size()} {dim}")
-
-    # support old LoRA without alpha
-    for key in modules_dim.keys():
-        if key not in modules_alpha:
-            modules_alpha[key] = modules_dim[key]
-
+    modules_dim, modules_alpha = adapter_merge.dimensions_from_weights(weights_sd)
     return LoRANetwork(text_encoder, unet, multiplier=multiplier, modules_dim=modules_dim, modules_alpha=modules_alpha)
 
 
@@ -459,13 +418,13 @@ class LoRANetwork(torch.nn.Module):
         for lora in self.text_encoder_loras + self.unet_loras:
             lora.unapply_to()
 
-    def merge_to(self, multiplier=1.0):
+    def merge_to(self, multiplier=None):
         logger.info("merge LoRA weights to original weights")
         for lora in tqdm(self.text_encoder_loras + self.unet_loras):
             lora.merge_to(multiplier)
         logger.info(f"weights are merged")
 
-    def restore_from(self, multiplier=1.0):
+    def restore_from(self, multiplier=None):
         logger.info("restore LoRA weights from original weights")
         for lora in tqdm(self.text_encoder_loras + self.unet_loras):
             lora.restore_from(multiplier)
