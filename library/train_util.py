@@ -6555,6 +6555,7 @@ def verify_training_args(args: argparse.Namespace):
     """
     enable_high_vram(args)
 
+    verify_nesterov_args(getattr(args, "optimizer_type", None), getattr(args, "optimizer_args", None))
     workers = getattr(args, "max_data_loader_n_workers", 0)
     if type(workers) is not int or workers < 0:
         raise ValueError("--max_data_loader_n_workers must be a non-negative integer")
@@ -7102,6 +7103,30 @@ def parse_key_value_arg(arg: str):
         return key, ast.literal_eval(raw)
     except (ValueError, SyntaxError):
         return key, raw
+
+
+def verify_nesterov_args(optimizer_type, optimizer_args):
+    """Validate the two built-in aliases before loading weights. Plain torch.optim.SGD is independent."""
+    name = str(optimizer_type).lower()
+    if name not in ("sgdnesterov", "sgdnesterov8bit") or not optimizer_args:
+        return
+    options = dict(map(parse_key_value_arg, optimizer_args))
+    if "nesterov" in options:
+        raise ValueError(f"{optimizer_type} supplies nesterov=True automatically. Remove nesterov from optimizer_args.")
+    for key in ("momentum", "dampening", "weight_decay"):
+        if key in options:
+            value = options[key]
+            if type(value) not in (float, int) or (isinstance(value, float) and not math.isfinite(value)):
+                raise ValueError(f"{optimizer_type} requires a finite number for {key}")
+    if options.get("weight_decay", 0) < 0:
+        raise ValueError(f"{optimizer_type} requires weight_decay >= 0")
+    momentum, dampening = options.get("momentum", 0.9), options.get("dampening", 0)
+    if name == "sgdnesterov8bit":
+        # bitsandbytes passes (momentum, dampening) as the two betas to Optimizer1State.
+        if not (0 < momentum < 1 and 0 <= dampening < 1):
+            raise ValueError("SGDNesterov8bit requires 0 < momentum < 1 and 0 <= dampening < 1")
+    elif momentum <= 0 or dampening != 0:
+        raise ValueError("SGDNesterov requires momentum > 0 and dampening=0")
 
 
 def _base_optimizer_class(optimizer_kwargs):

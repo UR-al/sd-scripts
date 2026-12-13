@@ -34,6 +34,29 @@ def test_default_is_none():
     assert inspect.signature(train_util.get_optimizer).parameters["optimizer_kwargs"].default is None
 
 
+@pytest.mark.parametrize("name,arg", [
+    ("SGDNesterov", "dampening=0.01"), ("SGDNesterov", "momentum=0.0"),
+    ("SGDNesterov", "nesterov=True"), ("SGDNesterov8bit", "dampening=1"),
+    ("SGDNesterov8bit", "momentum=1.0"), ("SGDNesterov8bit", "momentum=0"),
+    ("SGDNesterov8bit", "weight_decay=-0.01"), ("SGDNesterov", "momentum='bad'"),
+])
+def test_invalid_nesterov_settings_are_refused_before_loading_weights(name, arg):
+    args = _args("--optimizer_type", name, "--optimizer_args", arg)
+    with pytest.raises(ValueError, match=arg.split("=")[0]):
+        train_util.verify_training_args(args)
+
+
+@pytest.mark.parametrize("name,opts", [
+    ("SGDNesterov", ["dampening=0.0", "momentum=1.0", "weight_decay=0.01"]),
+    ("SGDNesterov8bit", ["dampening=0.01", "weight_decay=0.01"]),
+    ("torch.optim.SGD", ["dampening=0.1", "momentum=0"]),
+])
+def test_nesterov_preflight_preserves_supported_options(name, opts):
+    args = _args("--optimizer_type", name, "--optimizer_args", *opts)
+    train_util.verify_training_args(args)
+    assert args.optimizer_args == opts
+
+
 def test_second_call_parses_its_own_optimizer_args():
     first = _args("--optimizer_type", "AdamW", "--optimizer_args", "weight_decay=0.5", "betas=(0.8,0.9)")
     _, first_args, first_opt = train_util.get_optimizer(first, [_param()])
