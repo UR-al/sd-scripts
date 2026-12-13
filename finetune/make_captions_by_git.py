@@ -130,8 +130,11 @@ def main(args):
             image, image_path = data
             if image is None:
                 try:
-                    image = Image.open(image_path)
-                    image = to_srgb(image)
+                    with Image.open(image_path) as source:
+                        image = to_srgb(source)
+                        # A readable header can still hide truncated pixels.
+                        # Report that here, before the processor sees the batch.
+                        image.load()
                 except Exception as e:
                     logger.error(f"Could not load image path / 画像を読み込めません: {image_path}, error: {e}")
                     continue
