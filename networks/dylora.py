@@ -14,6 +14,7 @@ import os
 import random
 from typing import Dict, List, Optional, Tuple, Type, Union
 from networks.network_base import _tag_all_network_params
+from networks import adapter_merge
 from diffusers import AutoencoderKL
 from transformers import CLIPTextModel
 import torch
@@ -89,6 +90,9 @@ class DyLoRAModule(torch.nn.Module):
 
         self.multiplier = multiplier
         self.org_module = org_module  # remove in applying
+
+    def merge_to(self, sd, dtype=None, device=None):
+        adapter_merge.merge_projection(self, sd, dtype, device)
 
     def apply_to(self):
         self.org_forward = self.org_module.forward
@@ -252,24 +256,7 @@ def create_network_from_weights(multiplier, file, vae, text_encoder, unet, weigh
             weights_sd = torch.load(file, map_location="cpu", weights_only=True)
 
     # get dim/alpha mapping
-    modules_dim = {}
-    modules_alpha = {}
-    for key, value in weights_sd.items():
-        if "." not in key:
-            continue
-
-        lora_name = key.split(".")[0]
-        if "alpha" in key:
-            modules_alpha[lora_name] = value
-        elif "lora_down" in key:
-            dim = value.size()[0]
-            modules_dim[lora_name] = dim
-            # logger.info(f"{lora_name} {value.size()} {dim}")
-
-    # support old LoRA without alpha
-    for key in modules_dim.keys():
-        if key not in modules_alpha:
-            modules_alpha[key] = modules_dim[key]
+    modules_dim, modules_alpha = adapter_merge.dimensions_from_weights(weights_sd)
 
     module_class = DyLoRAModule
 
@@ -424,34 +411,11 @@ class DyLoRANetwork(torch.nn.Module):
             lora.apply_to()
             self.add_module(lora.lora_name, lora.train(self.training))
 
-    """
-    def merge_to(self, text_encoder, unet, weights_sd, dtype, device):
-        apply_text_encoder = apply_unet = False
-        for key in weights_sd.keys():
-            if key.startswith(DyLoRANetwork.LORA_PREFIX_TEXT_ENCODER):
-                apply_text_encoder = True
-            elif key.startswith(DyLoRANetwork.LORA_PREFIX_UNET):
-                apply_unet = True
+    def is_mergeable(self):
+        return True
 
-        if apply_text_encoder:
-            logger.info("enable LoRA for text encoder")
-        else:
-            self.text_encoder_loras = []
-
-        if apply_unet:
-            logger.info("enable LoRA for U-Net")
-        else:
-            self.unet_loras = []
-
-        for lora in self.text_encoder_loras + self.unet_loras:
-            sd_for_lora = {}
-            for key in weights_sd.keys():
-                if key.startswith(lora.lora_name):
-                    sd_for_lora[key[len(lora.lora_name) + 1 :]] = weights_sd[key]
-            lora.merge_to(sd_for_lora, dtype, device)
-
-        logger.info(f"weights are merged")
-    """
+    def merge_to(self, text_encoder, unet, weights_sd, dtype=None, device=None):
+        adapter_merge.merge_lora_modules(self.text_encoder_loras + self.unet_loras, weights_sd, dtype, device)
 
     # 二つのText Encoderに別々の学習率を設定できるようにするといいかも
     def prepare_optimizer_params(self, 
