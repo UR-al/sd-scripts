@@ -183,25 +183,7 @@ class LoRAModule(torch.nn.Module):
 
             lx = self.lora_up(lx)
 
-            # LoRA Gradient-Guided Perturbation Optimization
-            if (
-                self.training
-                and self.ggpo_sigma is not None
-                and self.ggpo_beta is not None
-                and self.combined_weight_norms is not None
-                and self.grad_norms is not None
-            ):
-                with torch.no_grad():
-                    perturbation_scale = (self.ggpo_sigma * torch.sqrt(self.combined_weight_norms**2)) + (
-                        self.ggpo_beta * (self.grad_norms**2)
-                    )
-                    perturbation_scale_factor = (perturbation_scale * self.perturbation_norm_factor).to(self.device)
-                    perturbation = torch.randn(self.org_module_shape, dtype=self.dtype, device=self.device)
-                    perturbation.mul_(perturbation_scale_factor)
-                    perturbation_output = x @ perturbation.T  # Result: (batch × n)
-                return org_forwarded + (self.multiplier * scale * lx) + perturbation_output
-            else:
-                return org_forwarded + lx * self.multiplier * scale
+            return self._add_ggpo(x, org_forwarded + lx * self.multiplier * scale)
         else:
             lxs = [lora_down(x) for lora_down in self.lora_down]
 
@@ -220,7 +202,20 @@ class LoRAModule(torch.nn.Module):
 
             lxs = [lora_up(lx) for lora_up, lx in zip(self.lora_up, lxs)]
 
-            return org_forwarded + torch.cat(lxs, dim=-1) * self.multiplier * scale
+            return self._add_ggpo(x, org_forwarded + torch.cat(lxs, dim=-1) * self.multiplier * scale)
+
+    def _add_ggpo(self, x, output):
+        if (not self.training or self.ggpo_sigma is None or self.ggpo_beta is None
+                or self.combined_weight_norms is None or self.grad_norms is None):
+            return output
+        with torch.no_grad():
+            perturbation_scale = (self.ggpo_sigma * self.combined_weight_norms.abs()
+                                  + self.ggpo_beta * self.grad_norms.square())
+            factor = (perturbation_scale * self.perturbation_norm_factor).to(self.device)
+            perturbation = torch.randn(self.org_module_shape, dtype=self.dtype, device=self.device)
+            perturbation.mul_(factor)
+            noise = x @ perturbation.T
+        return output + noise
 
     @torch.no_grad()
     def initialize_norm_cache(self, org_module_weight: Tensor):
@@ -294,8 +289,16 @@ class LoRAModule(torch.nn.Module):
         if self.training is False:
             return
 
+        if self.split_dims is not None:
+            # Keep the original output order without expanding the zero off-diagonal blocks.
+            parts = [(up.weight @ down.weight).mul_(self.scale).norm(dim=1, keepdim=True)
+                     for up, down in zip(self.lora_up, self.lora_down)]
+            self.weight_norms = torch.cat(parts, dim=0)
+            self.combined_weight_norms = torch.sqrt(self.org_weight_norm_estimate**2 + self.weight_norms.square())
+            return
+
         module_weights = self.lora_up.weight @ self.lora_down.weight
-        module_weights.mul(self.scale)
+        module_weights.mul_(self.scale)
 
         self.weight_norms = torch.norm(module_weights, dim=1, keepdim=True)
         self.combined_weight_norms = torch.sqrt(
@@ -306,6 +309,19 @@ class LoRAModule(torch.nn.Module):
     def update_grad_norms(self):
         if self.training is False:
             print(f"skipping update_grad_norms for {self.lora_name}")
+            return
+
+        if self.split_dims is not None:
+            if self.ggpo_beta is None or self.ggpo_sigma is None:
+                return
+            norms = []
+            for up, down in zip(self.lora_up, self.lora_down):
+                if up.weight.grad is None or down.weight.grad is None:
+                    self.grad_norms = None
+                    return
+                grad = self.scale * (up.weight @ down.weight.grad + up.weight.grad @ down.weight)
+                norms.append(grad.norm(dim=1, keepdim=True))
+            self.grad_norms = torch.cat(norms, dim=0)
             return
 
         lora_down_grad = None
