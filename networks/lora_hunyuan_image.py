@@ -15,7 +15,7 @@ from torch import Tensor
 import re
 
 from networks import lora_flux
-from networks import adapter_merge
+from networks import adapter_merge, split_projection
 from library.hunyuan_image_vae import HunyuanVAE2D
 
 from library.utils import setup_logging
@@ -75,7 +75,7 @@ def create_network(
     # split qkv
     split_qkv = kwargs.get("split_qkv", False)
     if split_qkv is not None:
-        split_qkv = True if split_qkv == "True" else False
+        split_qkv = str(split_qkv).lower() == "true"
 
     ggpo_beta = kwargs.get("ggpo_beta", None)
     ggpo_sigma = kwargs.get("ggpo_sigma", None)
@@ -326,9 +326,9 @@ class HunyuanImageLoRANetwork(lora_flux.LoRANetwork):
                             split_dims = None
                             if is_dit and split_qkv:
                                 if "double" in lora_name and "qkv" in lora_name:
-                                    split_dims = self.get_qkv_mlp_split_dims()[:3]  # qkv only
+                                    split_dims = split_projection.dimensions(child_module)
                                 elif "single" in lora_name and "linear1" in lora_name:
-                                    split_dims = self.get_qkv_mlp_split_dims()  # qkv + mlp
+                                    split_dims = split_projection.dimensions(child_module, with_mlp=True)
 
                             lora = module_class(
                                 lora_name,

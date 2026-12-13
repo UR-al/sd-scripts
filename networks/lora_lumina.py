@@ -14,7 +14,7 @@ from diffusers.models.autoencoders.autoencoder_kl import AutoencoderKL
 from transformers import CLIPTextModel
 import torch
 from networks.network_base import _tag_all_network_params
-from networks import adapter_merge
+from networks import adapter_merge, split_projection
 from torch import Tensor, nn
 from library.utils import setup_logging
 
@@ -98,7 +98,9 @@ class LoRAModule(torch.nn.Module):
             alpha = alpha.detach().cpu().float().item()  # without casting, bf16 causes error
         alpha = self.lora_dim if alpha is None or alpha == 0 else alpha
         self.scale = alpha / self.lora_dim
-        self.register_buffer("alpha", torch.tensor(alpha))  # 定数として扱える
+        self.register_buffer("alpha", torch.tensor(float(alpha)))
+        if split_dims is not None:
+            split_projection.attach(self)
 
         # same as microsoft's
         self.multiplier = multiplier
@@ -163,13 +165,7 @@ class LoRAModule(torch.nn.Module):
 
             # rank dropout
             if self.rank_dropout is not None and self.training:
-                masks = [torch.rand((lx.size(0), self.lora_dim), device=lx.device) > self.rank_dropout for lx in lxs]
-                for i in range(len(lxs)):
-                    if len(lxs[i].size()) == 3:
-                        masks[i] = masks[i].unsqueeze(1)
-                    elif len(lxs[i].size()) == 4:
-                        masks[i] = masks[i].unsqueeze(-1).unsqueeze(-1)
-                    lxs[i] = lxs[i] * masks[i]
+                lxs = split_projection.drop_ranks(lxs, self.rank_dropout)
 
                 # scaling for rank dropout: treat as if the rank is changed
                 scale = self.scale * (1.0 / (1.0 - self.rank_dropout))  # redundant for readability
@@ -192,7 +188,7 @@ class LoRAInfModule(LoRAModule):
         **kwargs,
     ):
         # no dropout for inference
-        super().__init__(lora_name, org_module, multiplier, lora_dim, alpha)
+        super().__init__(lora_name, org_module, multiplier, lora_dim, alpha, split_dims=kwargs.get("split_dims"))
 
         self.org_module_ref = [org_module]  # 後から参照できるように
         self.enabled = True
@@ -301,7 +297,7 @@ def create_network(
     # split qkv
     split_qkv = kwargs.get("split_qkv", False)
     if split_qkv is not None:
-        split_qkv = True if split_qkv == "True" else False
+        split_qkv = str(split_qkv).lower() == "true"
 
     # verbose
     verbose = kwargs.get("verbose", False)
@@ -520,6 +516,10 @@ class LoRANetwork(torch.nn.Module):
                             skipped.append(lora_name)
                             continue
 
+                        split_dims = None
+                        if is_lumina and split_qkv and lora_name.endswith("_qkv"):
+                            split_dims = split_projection.dimensions(child_module, grouped_queries=True)
+
                         lora = module_class(
                             lora_name,
                             child_module,
@@ -529,6 +529,7 @@ class LoRANetwork(torch.nn.Module):
                             dropout=dropout,
                             rank_dropout=rank_dropout,
                             module_dropout=module_dropout,
+                            split_dims=split_dims,
                         )
                         loras.append(lora)
 
@@ -616,105 +617,6 @@ class LoRANetwork(torch.nn.Module):
 
         info = self.load_state_dict(weights_sd, False)
         return info
-
-    def load_state_dict(self, state_dict, strict=True):
-        # override to convert original weight to split qkv
-        if not self.split_qkv:
-            return super().load_state_dict(state_dict, strict)
-
-        # # split qkv
-        # for key in list(state_dict.keys()):
-        #     if "double" in key and "qkv" in key:
-        #         split_dims = [3072] * 3
-        #     elif "single" in key and "linear1" in key:
-        #         split_dims = [3072] * 3 + [12288]
-        #     else:
-        #         continue
-
-        #     weight = state_dict[key]
-        #     lora_name = key.split(".")[0]
-
-        #     if key not in state_dict:
-        #         continue  # already merged
-
-        #     # (rank, in_dim) * 3
-        #     down_weights = [state_dict.pop(f"{lora_name}.lora_down.{i}.weight") for i in range(len(split_dims))]
-        #     # (split dim, rank) * 3
-        #     up_weights = [state_dict.pop(f"{lora_name}.lora_up.{i}.weight") for i in range(len(split_dims))]
-
-        #     alpha = state_dict.pop(f"{lora_name}.alpha")
-
-        #     # merge down weight
-        #     down_weight = torch.cat(down_weights, dim=0)  # (rank, split_dim) * 3 -> (rank*3, sum of split_dim)
-
-        #     # merge up weight (sum of split_dim, rank*3)
-        #     rank = up_weights[0].size(1)
-        #     up_weight = torch.zeros((sum(split_dims), down_weight.size(0)), device=down_weight.device, dtype=down_weight.dtype)
-        #     i = 0
-        #     for j in range(len(split_dims)):
-        #         up_weight[i : i + split_dims[j], j * rank : (j + 1) * rank] = up_weights[j]
-        #         i += split_dims[j]
-
-        #     state_dict[f"{lora_name}.lora_down.weight"] = down_weight
-        #     state_dict[f"{lora_name}.lora_up.weight"] = up_weight
-        #     state_dict[f"{lora_name}.alpha"] = alpha
-
-        #     # print(
-        #     #     f"merged {lora_name}: {lora_name}, {[w.shape for w in down_weights]}, {[w.shape for w in up_weights]} to {down_weight.shape}, {up_weight.shape}"
-        #     # )
-        #     print(f"new key: {lora_name}.lora_down.weight, {lora_name}.lora_up.weight, {lora_name}.alpha")
-
-        return super().load_state_dict(state_dict, strict)
-
-    def state_dict(self, destination=None, prefix="", keep_vars=False):
-        if not self.split_qkv:
-            return super().state_dict(destination=destination, prefix=prefix, keep_vars=keep_vars)
-
-        # merge qkv
-        state_dict = super().state_dict(destination=destination, prefix=prefix, keep_vars=keep_vars)
-        new_state_dict = {}
-        for key in list(state_dict.keys()):
-            if "qkv" in key:
-                # Lumina 2B: dim=2304, n_heads=24, n_kv_heads=8, head_dim=96
-                # Q=24*96=2304, K=8*96=768, V=8*96=768
-                split_dims = [2304, 768, 768]
-            else:
-                new_state_dict[key] = state_dict[key]
-                continue
-
-            if key not in state_dict:
-                continue  # already merged
-
-            lora_name = key.split(".")[0]
-
-            # (rank, in_dim) * 3
-            down_weights = [state_dict.pop(f"{lora_name}.lora_down.{i}.weight") for i in range(len(split_dims))]
-            # (split dim, rank) * 3
-            up_weights = [state_dict.pop(f"{lora_name}.lora_up.{i}.weight") for i in range(len(split_dims))]
-
-            alpha = state_dict.pop(f"{lora_name}.alpha")
-
-            # merge down weight
-            down_weight = torch.cat(down_weights, dim=0)  # (rank, split_dim) * 3 -> (rank*3, sum of split_dim)
-
-            # merge up weight (sum of split_dim, rank*3)
-            rank = up_weights[0].size(1)
-            up_weight = torch.zeros((sum(split_dims), down_weight.size(0)), device=down_weight.device, dtype=down_weight.dtype)
-            i = 0
-            for j in range(len(split_dims)):
-                up_weight[i : i + split_dims[j], j * rank : (j + 1) * rank] = up_weights[j]
-                i += split_dims[j]
-
-            new_state_dict[f"{lora_name}.lora_down.weight"] = down_weight
-            new_state_dict[f"{lora_name}.lora_up.weight"] = up_weight
-            new_state_dict[f"{lora_name}.alpha"] = alpha
-
-            # print(
-            #     f"merged {lora_name}: {lora_name}, {[w.shape for w in down_weights]}, {[w.shape for w in up_weights]} to {down_weight.shape}, {up_weight.shape}"
-            # )
-            print(f"new key: {lora_name}.lora_down.weight, {lora_name}.lora_up.weight, {lora_name}.alpha")
-
-        return new_state_dict
 
     def apply_to(self, text_encoders, flux, apply_text_encoder=True, apply_unet=True):
         if apply_text_encoder:
@@ -920,6 +822,8 @@ class LoRANetwork(torch.nn.Module):
             lora.enabled = False
 
     def apply_max_norm_regularization(self, max_norm_value, device):
+        if self.split_qkv:
+            return split_projection.regularize(self.text_encoder_loras + self.unet_loras, max_norm_value, device)
         downkeys = []
         upkeys = []
         alphakeys = []
