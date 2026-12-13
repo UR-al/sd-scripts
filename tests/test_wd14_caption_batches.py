@@ -76,3 +76,19 @@ def test_mixed_or_empty_wd_batches_preserve_good_inputs(tmp_path, monkeypatch, w
         name: {"tags": "red, untouched, blue", "image_size": [18, 9]} for name in ("02", "04")
     }
     assert not list(paths.glob("*.txt"))
+
+
+@pytest.mark.parametrize("mapped", [False, True])
+def test_wd_replacements_leave_unmatched_tags_alone(tmp_path, monkeypatch, mapped):
+    paths, _, invoke = setup_tagger(tmp_path, monkeypatch, mapped=mapped)
+    Image.new("RGB", (19, 17), "blue").save(paths / "그림.png")
+    invoke("--tag_replacement", r"red,warm\,tone;blue,cool\;tone", "--caption_separator", " | ")
+    assert (paths / "그림.txt").read_text(encoding="utf-8") == "warm,tone | untouched | cool;tone\n"
+
+
+def test_invalid_wd_replacement_does_not_write(tmp_path, monkeypatch):
+    paths, calls, invoke = setup_tagger(tmp_path, monkeypatch)
+    Image.new("RGB", (16, 16), "red").save(paths / "plain.png")
+    with pytest.raises(ValueError, match="tag_replacement"):
+        invoke("--tag_replacement", "red,orange,blue")
+    assert not calls and not list(paths.glob("*.txt"))

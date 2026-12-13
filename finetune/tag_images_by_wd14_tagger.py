@@ -3,6 +3,7 @@ import csv
 import json
 import math
 import os
+import re
 from pathlib import Path
 from typing import Optional
 
@@ -104,6 +105,15 @@ def collate_fn_no_op(batch):
 
 
 def main(args):
+    replacements = {}
+    if args.tag_replacement is not None:
+        for pair in re.split(r"(?<!\\);", args.tag_replacement):
+            tags = re.split(r"(?<!\\),", pair)
+            if len(tags) != 2 or not tags[0]:
+                raise ValueError("tag_replacement expects source,target pairs separated by semicolons")
+            source, target = (re.sub(r"\\([,;])", r"\1", tag) for tag in tags)
+            replacements[source] = target
+
     # model location is model_dir + repo_id
     # given repo_id may be "namespace/repo_name" or "namespace/repo_name/subdir"
     # so we split it to "namespace/reponame" and "subdir"
@@ -236,27 +246,6 @@ def main(args):
     def remove_underscore(tags):
         return [tag.replace("_", " ") if len(tag) > 3 else tag for tag in tags]
 
-    def process_tag_replacement(tags: list[str], tag_replacements_arg: str) -> list[str]:
-        # escape , and ; in tag_replacement: wd14 tag names may contain , and ;,
-        # so user must be specified them like `aa\,bb,AA\,BB;cc\;dd,CC\;DD` which means
-        # `aa,bb` is replaced with `AA,BB` and `cc;dd` is replaced with `CC;DD`
-        escaped_tag_replacements = tag_replacements_arg.replace("\\,", "@@@@").replace("\\;", "####")
-        tag_replacements = escaped_tag_replacements.split(";")
-
-        for tag_replacements_arg in tag_replacements:
-            tags = tag_replacements_arg.split(",")  # source, target
-            assert (
-                len(tags) == 2
-            ), f"tag replacement must be in the format of `source,target` / タグの置換は `置換元,置換先` の形式で指定してください: {args.tag_replacement}"
-
-            source, target = [tag.replace("@@@@", ",").replace("####", ";") for tag in tags]
-            logger.info(f"replacing tag: {source} -> {target}")
-
-            if source in tags:
-                tags[tags.index(source)] = target
-
-        return tags
-
     if default_format:
         with open(os.path.join(model_location, CSV_FILE), "r", encoding="utf-8") as f:
             reader = csv.reader(f)
@@ -275,10 +264,10 @@ def main(args):
             rating_tags = remove_underscore(rating_tags)
             character_tags = remove_underscore(character_tags)
             general_tags = remove_underscore(general_tags)
-        if args.tag_replacement is not None:
-            process_tag_replacement(rating_tags, args.tag_replacement)
-            process_tag_replacement(general_tags, args.tag_replacement)
-            process_tag_replacement(character_tags, args.tag_replacement)
+        if replacements:
+            rating_tags = [replacements.get(tag, tag) for tag in rating_tags]
+            general_tags = [replacements.get(tag, tag) for tag in general_tags]
+            character_tags = [replacements.get(tag, tag) for tag in character_tags]
     else:
         with open(os.path.join(model_location, TAG_JSON_FILE), "r", encoding="utf-8") as f:
             tag_mapping = json.load(f)
@@ -305,8 +294,7 @@ def main(args):
 
             if args.remove_underscore:
                 tag = remove_underscore([tag])[0]
-            if args.tag_replacement is not None:
-                tag = process_tag_replacement([tag], args.tag_replacement)[0]
+            tag = replacements.get(tag, tag)
             if category == "Character" and args.character_tag_expand:
                 tag_list = [tag]
                 expand_character_tags(tag_list)
