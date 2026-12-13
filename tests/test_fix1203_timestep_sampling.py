@@ -28,9 +28,9 @@ from library.sd3_train_utils import FlowMatchEulerDiscreteScheduler
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HEAD_COMMIT = "6b4341ec"  # the commit these fixes were made against
-RECIPE_DIR = os.path.normpath(os.path.join(REPO, os.pardir, os.pardir))
-# train29_t214.ps1 passes config_anima29.toml, the run adds config_anima29_const_bcoff.toml as a second --config_file
-RECIPE_FILES = ("config_anima29.toml", "config_anima29_const_bcoff.toml")
+RECIPE_DIR = os.environ.get("SD_SCRIPTS_TEST_LAUNCHER", os.path.dirname(os.path.dirname(REPO)))
+# Only the last --config_file was read for this run. The base TOML is now used for a different sampler.
+RECIPE_FILE = "config_anima29_const_bcoff.toml"
 SCHED = FlowMatchEulerDiscreteScheduler(num_train_timesteps=1000, shift=3.0)
 N = 4096  # variance-reduced sample size for the distribution checks
 N_REF = 100_000  # plain random reference draws
@@ -385,9 +385,11 @@ def _recipe_args():
     import anima_train_network
 
     args = anima_train_network.setup_parser().parse_args([])
-    found = [f for f in RECIPE_FILES if os.path.isfile(os.path.join(RECIPE_DIR, f))]
-    for name in found:  # only the last --config_file is read; both files carry the same sampling settings
-        with open(os.path.join(RECIPE_DIR, name), encoding="utf-8") as f:
+    recipe = os.path.join(RECIPE_DIR, RECIPE_FILE)
+    if not os.path.isfile(recipe):
+        recipe = os.path.join(RECIPE_DIR, "_archive", "configs", RECIPE_FILE)
+    if os.path.isfile(recipe):
+        with open(recipe, encoding="utf-8") as f:
             cfg = toml.load(f)
         flat = {}
         for key, value in cfg.items():
@@ -395,7 +397,7 @@ def _recipe_args():
         for key, value in flat.items():
             if hasattr(args, key):
                 setattr(args, key, value)
-    if not found:  # the recipe's sampling settings, as of 2026-12-03
+    else:  # a standalone checkout still replays the 2026-12-03 sampling settings
         args.timestep_sampling, args.sigmoid_scale = "sigmoid", 1.0
     timestep_presets.resolve(args)
     assert args.timestep_sampling == "sigmoid" and float(args.sigmoid_scale) == 1.0
