@@ -10200,11 +10200,12 @@ class ImageLoadingDataset(torch.utils.data.Dataset):
         try:
             if self.alpha is None:
                 with Image.open(img_path) as source:
-                    image = to_srgb(source)
+                    # With no ICC profile, to_srgb can return the lazy source itself.
+                    # Decode and copy its pixels while Pillow still owns the open file.
+                    tensor_pil = transforms.functional.pil_to_tensor(to_srgb(source))
             else:
                 image = Image.fromarray(load_image(img_path, self.alpha))
-            # convert to tensor temporarily so dataloader will accept it
-            tensor_pil = transforms.functional.pil_to_tensor(image)
+                tensor_pil = transforms.functional.pil_to_tensor(image)
         except Exception as e:
             logger.error(f"Could not load image path / 画像を読み込めません: {img_path}, error: {e}")
             return None
