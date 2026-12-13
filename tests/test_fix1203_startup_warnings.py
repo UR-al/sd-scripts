@@ -39,10 +39,12 @@ from library import anchor_loss, custom_train_functions, dist_match, flux_train_
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BASE_COMMIT = "6b4341ec"  # the trainer before the 12-03 fixes
-LAUNCHER = r"C:\Users\URL\Desktop\LoRA_Easy_Training_Scripts"
+LAUNCHER = os.environ.get("SD_SCRIPTS_TEST_LAUNCHER", os.path.dirname(os.path.dirname(REPO)))
 RECIPE = os.path.join(LAUNCHER, "config_anima29_const_bcoff.toml")
+if not os.path.isfile(RECIPE):
+    RECIPE = os.path.join(LAUNCHER, "_archive", "configs", os.path.basename(RECIPE))
 BASE_CONFIG = os.path.join(LAUNCHER, "config_anima29.toml")
-RECIPE_DATA = r"C:\Users\URL\Desktop\Dconfig\enaa97_gemini_study_dataset_config.toml"
+RECIPE_DATA = os.path.join(os.path.dirname(LAUNCHER), "Dconfig", "enaa97_gemini_study_dataset_config.toml")
 
 # a value that would matter on another model, per option of anima_train_network.ANIMA_IGNORED_OPTION_GROUPS
 ANIMA_SET_VALUES = {
