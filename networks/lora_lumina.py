@@ -14,6 +14,7 @@ from diffusers.models.autoencoders.autoencoder_kl import AutoencoderKL
 from transformers import CLIPTextModel
 import torch
 from networks.network_base import _tag_all_network_params
+from networks import adapter_merge
 from torch import Tensor, nn
 from library.utils import setup_logging
 
@@ -201,99 +202,11 @@ class LoRAInfModule(LoRAModule):
         self.network = network
 
     # freezeしてマージする
-    def merge_to(self, sd, dtype, device):
-        # extract weight from org_module
-        org_sd = self.org_module.state_dict()
-        weight = org_sd["weight"]
-        org_dtype = weight.dtype
-        org_device = weight.device
+    def merge_to(self, sd, dtype=None, device=None):
+        adapter_merge.merge_projection(self, sd, dtype, device)
 
-        if dtype is None:
-            dtype = org_dtype
-        if device is None:
-            device = org_device
-
-        weight = weight.to(torch.float).to(device)  # calc in float
-
-        if self.split_dims is None:
-            # get up/down weight
-            down_weight = sd["lora_down.weight"].to(torch.float).to(device)
-            up_weight = sd["lora_up.weight"].to(torch.float).to(device)
-
-            # merge weight
-            if len(weight.size()) == 2:
-                # linear
-                weight = weight + self.multiplier * (up_weight @ down_weight) * self.scale
-            elif down_weight.size()[2:4] == (1, 1):
-                # conv2d 1x1
-                weight = (
-                    weight
-                    + self.multiplier
-                    * (up_weight.squeeze(3).squeeze(2) @ down_weight.squeeze(3).squeeze(2)).unsqueeze(2).unsqueeze(3)
-                    * self.scale
-                )
-            else:
-                # conv2d 3x3
-                conved = torch.nn.functional.conv2d(down_weight.permute(1, 0, 2, 3), up_weight).permute(1, 0, 2, 3)
-                # logger.info(conved.size(), weight.size(), module.stride, module.padding)
-                weight = weight + self.multiplier * conved * self.scale
-
-            # set weight to org_module
-            org_sd["weight"] = weight.to(dtype)
-            self.org_module.load_state_dict(org_sd)
-        else:
-            # split_dims: merge each split's LoRA into the correct slice of the fused QKV weight
-            for i in range(len(self.split_dims)):
-                # get up/down weight
-                down_weight = sd[f"lora_down.{i}.weight"].to(torch.float).to(device)  # (rank, in_dim)
-                up_weight = sd[f"lora_up.{i}.weight"].to(torch.float).to(device)  # (split_dim, rank)
-
-                # merge into the correct slice of the fused weight
-                start = sum(self.split_dims[:i])
-                end = sum(self.split_dims[:i + 1])
-                weight[start:end] += self.multiplier * (up_weight @ down_weight) * self.scale
-
-            # set weight to org_module
-            org_sd["weight"] = weight.to(dtype)
-            self.org_module.load_state_dict(org_sd)
-
-    # 復元できるマージのため、このモジュールのweightを返す
     def get_weight(self, multiplier=None):
-        if multiplier is None:
-            multiplier = self.multiplier
-
-        # Handle split_dims case where lora_down/lora_up are ModuleList
-        if self.split_dims is not None:
-            # Each sub-module produces a partial weight; concatenate along output dim
-            weights = []
-            for lora_up, lora_down in zip(self.lora_up, self.lora_down):
-                up_w = lora_up.weight.to(torch.float)
-                down_w = lora_down.weight.to(torch.float)
-                weights.append(up_w @ down_w)
-            weight = self.multiplier * torch.cat(weights, dim=0) * self.scale
-            return weight
-
-        # get up/down weight from module
-        up_weight = self.lora_up.weight.to(torch.float)
-        down_weight = self.lora_down.weight.to(torch.float)
-
-        # pre-calculated weight
-        if len(down_weight.size()) == 2:
-            # linear
-            weight = self.multiplier * (up_weight @ down_weight) * self.scale
-        elif down_weight.size()[2:4] == (1, 1):
-            # conv2d 1x1
-            weight = (
-                self.multiplier
-                * (up_weight.squeeze(3).squeeze(2) @ down_weight.squeeze(3).squeeze(2)).unsqueeze(2).unsqueeze(3)
-                * self.scale
-            )
-        else:
-            # conv2d 3x3
-            conved = torch.nn.functional.conv2d(down_weight.permute(1, 0, 2, 3), up_weight).permute(1, 0, 2, 3)
-            weight = self.multiplier * conved * self.scale
-
-        return weight
+        return adapter_merge.projection_delta(self, multiplier)
 
     def set_region(self, region):
         self.region = region
@@ -438,36 +351,8 @@ def create_network_from_weights(multiplier, file, ae, text_encoders, lumina, wei
             weights_sd = torch.load(file, map_location="cpu", weights_only=False)
 
     # get dim/alpha mapping, and train t5xxl
-    modules_dim = {}
-    modules_alpha = {}
-    for key, value in weights_sd.items():
-        if "." not in key:
-            continue
+    modules_dim, modules_alpha = adapter_merge.dimensions_from_weights(weights_sd)
 
-        lora_name = key.split(".")[0]
-        if "alpha" in key:
-            modules_alpha[lora_name] = value
-        elif "lora_down" in key:
-            dim = value.size()[0]
-            modules_dim[lora_name] = dim
-            # logger.info(lora_name, value.size(), dim)
-
-    # # split qkv
-    # double_qkv_rank = None
-    # single_qkv_rank = None
-    # rank = None
-    # for lora_name, dim in modules_dim.items():
-    #     if "double" in lora_name and "qkv" in lora_name:
-    #         double_qkv_rank = dim
-    #     elif "single" in lora_name and "linear1" in lora_name:
-    #         single_qkv_rank = dim
-    #     elif rank is None:
-    #         rank = dim
-    #     if double_qkv_rank is not None and single_qkv_rank is not None and rank is not None:
-    #         break
-    # split_qkv = (double_qkv_rank is not None and double_qkv_rank != rank) or (
-    #     single_qkv_rank is not None and single_qkv_rank != rank
-    # )
     split_qkv = False  # split_qkv is not needed to care, because state_dict is qkv combined
 
     module_class = LoRAInfModule if for_inference else LoRAModule
@@ -869,12 +754,7 @@ class LoRANetwork(torch.nn.Module):
         else:
             self.unet_loras = []
 
-        for lora in self.text_encoder_loras + self.unet_loras:
-            sd_for_lora = {}
-            for key in weights_sd.keys():
-                if key.startswith(lora.lora_name):
-                    sd_for_lora[key[len(lora.lora_name) + 1 :]] = weights_sd[key]
-            lora.merge_to(sd_for_lora, dtype, device)
+        adapter_merge.merge_lora_modules(self.text_encoder_loras + self.unet_loras, weights_sd, dtype, device)
 
         logger.info(f"weights are merged")
 

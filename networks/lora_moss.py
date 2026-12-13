@@ -10,6 +10,7 @@ import contextlib
 from typing import List, Optional
 
 from networks import lora_anima
+from networks import adapter_merge
 from networks.lora_anima import LoRAInfModule, LoRAModule  # noqa: F401 (re-exported for tools importing this module)
 
 MOSS_TARGET_REPLACE_MODULE = ["MossBlock"]
@@ -72,17 +73,9 @@ def create_network_from_weights(multiplier, file, ae, text_encoders, unet, weigh
             weights_sd = load_file(file)
         else:
             weights_sd = torch.load(file, map_location="cpu")
-    modules_dim, modules_alpha, train_text = {}, {}, False
-    for key, value in weights_sd.items():
-        if "." not in key:
-            continue
-        lora_name = key.split(".")[0]
-        if "alpha" in key:
-            modules_alpha[lora_name] = value
-        elif "lora_down" in key:
-            modules_dim[lora_name] = value.size()[0]
-        if "text_embedder_blocks" in lora_name:
-            train_text = True
+    modules_dim, modules_alpha = adapter_merge.dimensions_from_weights(weights_sd)
+    train_text = any("text_embedder_blocks" in name for name in modules_dim)
+
     module_class = lora_anima.LoRAInfModule if for_inference else lora_anima.LoRAModule
     with _moss_targets():
         network = MossLoRANetwork(text_encoders, unet, multiplier=multiplier, modules_dim=modules_dim,

@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 from networks.lora_flux import LoRAModule, LoRAInfModule
 from networks.network_base import _tag_all_network_params
+from networks import adapter_merge
 from library import sd3_models
 
 try:
@@ -199,26 +200,8 @@ def create_network_from_weights(multiplier, file, ae, text_encoders, mmdit, weig
             weights_sd = torch.load(file, map_location="cpu")
 
     # get dim/alpha mapping, and train t5xxl
-    modules_dim = {}
-    modules_alpha = {}
-    train_t5xxl = None
-    for key, value in weights_sd.items():
-        if "." not in key:
-            continue
-
-        lora_name = key.split(".")[0]
-        if "alpha" in key:
-            modules_alpha[lora_name] = value
-        elif "lora_down" in key:
-            dim = value.size()[0]
-            modules_dim[lora_name] = dim
-            # logger.info(lora_name, value.size(), dim)
-
-        if train_t5xxl is None or train_t5xxl is False:
-            train_t5xxl = "lora_te3" in lora_name
-
-    if train_t5xxl is None:
-        train_t5xxl = False
+    modules_dim, modules_alpha = adapter_merge.dimensions_from_weights(weights_sd)
+    train_t5xxl = any(name.startswith("lora_te3_") for name in modules_dim)
 
     split_qkv = False  # split_qkv is not needed to care, because state_dict is qkv combined
 
@@ -626,12 +609,7 @@ class LoRANetwork(torch.nn.Module):
         else:
             self.unet_loras = []
 
-        for lora in self.text_encoder_loras + self.unet_loras:
-            sd_for_lora = {}
-            for key in weights_sd.keys():
-                if key.startswith(lora.lora_name):
-                    sd_for_lora[key[len(lora.lora_name) + 1 :]] = weights_sd[key]
-            lora.merge_to(sd_for_lora, dtype, device)
+        adapter_merge.merge_lora_modules(self.text_encoder_loras + self.unet_loras, weights_sd, dtype, device)
 
         logger.info(f"weights are merged")
 

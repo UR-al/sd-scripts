@@ -9,6 +9,7 @@ from typing import Dict, List, Optional, Tuple, Type, Union
 import torch
 from library.sdxl_original_unet import InferSdxlUNet2DConditionModel
 from library.utils import setup_logging
+from networks.adapter_merge import group_adapter_weights
 
 setup_logging()
 import logging
@@ -554,12 +555,13 @@ class AdditionalNetwork(torch.nn.Module):
         else:
             self.unet_loras = []
 
-        for lora in self.text_encoder_loras + self.unet_loras:
-            sd_for_lora = {}
-            for key in weights_sd.keys():
-                if key.startswith(lora.lora_name):
-                    sd_for_lora[key[len(lora.lora_name) + 1 :]] = weights_sd[key]
-            lora.merge_to(sd_for_lora, dtype, device)
+        grouped = group_adapter_weights(weights_sd)
+        modules = self.text_encoder_loras + self.unet_loras
+        for lora in modules:
+            if lora.lora_name not in grouped:
+                raise ValueError(f"Missing adapter weights for {lora.lora_name}")
+        for lora in modules:
+            lora.merge_to(grouped[lora.lora_name], dtype, device)
 
         logger.info("weights are merged")
 
