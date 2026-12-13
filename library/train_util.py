@@ -32,7 +32,7 @@ from collections import deque
 from typing import Deque
 from library.laplace_mse_loss import mse_pyramid_loss_2d_non_reduced
 from library.focal_frequency_loss import FocalFrequencyLoss
-from library.image_utils import flatten_alpha, to_srgb
+from library.image_utils import flatten_alpha as flatten_alpha, to_srgb
 
 # from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -58,6 +58,14 @@ init_ipex()
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.optim import Optimizer
 from torchvision import transforms
+# Keep imports through train_util working for existing scripts and pickled datasets.
+from library.image_loading import (
+    IMAGE_EXTENSIONS,
+    ImageLoadingDataset as ImageLoadingDataset,
+    glob_images_pathlib as glob_images_pathlib,
+    load_image,
+)
+from library.jpeg_xl_util import get_jxl_size
 from transformers import CLIPTokenizer, CLIPTextModel, CLIPTextModelWithProjection
 import transformers
 from diffusers.optimization import (
@@ -102,7 +110,6 @@ import logging
 logger = logging.getLogger(__name__)
 # from library.attention_processors import FlashAttnProcessor
 # from library.hypernetwork import replace_attentions_for_hypernetwork
-from library.original_unet import UNet2DConditionModel
 
 HIGH_VRAM = False
 
@@ -122,33 +129,6 @@ STEP_DIFFUSERS_DIR_NAME = "{}-step{:08d}"
 # region dataset
 
 DEFAULT_MULTILINE_CAPTION_SEPARATOR = "---===---"
-
-IMAGE_EXTENSIONS = [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".PNG", ".JPG", ".JPEG", ".WEBP", ".BMP"]
-
-try:
-    import pillow_avif
-
-    IMAGE_EXTENSIONS.extend([".avif", ".AVIF"])
-except:
-    pass
-
-# JPEG-XL on Linux
-try:
-    from jxlpy import JXLImagePlugin
-    from library.jpeg_xl_util import get_jxl_size
-
-    IMAGE_EXTENSIONS.extend([".jxl", ".JXL"])
-except:
-    pass
-
-# JPEG-XL on Linux and Windows
-try:
-    import pillow_jxl
-    from library.jpeg_xl_util import get_jxl_size
-
-    IMAGE_EXTENSIONS.extend([".jxl", ".JXL"])
-except:
-    pass
 
 IMAGE_TRANSFORMS = transforms.Compose(
     [
@@ -4609,19 +4589,6 @@ def glob_images(directory, base="*"):
     return img_paths
 
 
-def glob_images_pathlib(dir_path, recursive):
-    image_paths = []
-    if recursive:
-        for ext in IMAGE_EXTENSIONS:
-            image_paths += list(dir_path.rglob("*" + ext))
-    else:
-        for ext in IMAGE_EXTENSIONS:
-            image_paths += list(dir_path.glob("*" + ext))
-    image_paths = list(set(image_paths))  # 重複を排除
-    image_paths.sort()
-    return image_paths
-
-
 class MinimalDataset(BaseDataset):
     def __init__(self, resolution, network_multiplier, train_inpainting=False, debug_dataset=False):
         super().__init__(resolution, network_multiplier, train_inpainting, debug_dataset)
@@ -4698,28 +4665,6 @@ def load_arbitrary_dataset(args, tokenizer=None) -> MinimalDataset:
     dataset_class = getattr(module, dataset_class)
     train_dataset_group: MinimalDataset = dataset_class(tokenizer, args.max_token_length, args.resolution, args.debug_dataset)
     return train_dataset_group
-
-
-_FLATTENED_ALPHA_LOGGED = set()
-
-
-def load_image(image_path, alpha=False):
-    try:
-        with Image.open(image_path) as image:
-            if alpha:
-                if not image.mode == "RGBA":
-                    image = image.convert("RGBA")
-            else:
-                flat = flatten_alpha(image)  # transparent areas -> white, not the colour stored under them
-                if flat is not image and image_path not in _FLATTENED_ALPHA_LOGGED:
-                    _FLATTENED_ALPHA_LOGGED.add(image_path)
-                    logger.info(f"transparent image composited onto white / 透過部分を白で合成しました: {image_path}")
-                image = to_srgb(flat)
-            img = np.array(image, np.uint8)
-            return img
-    except (IOError, OSError) as e:
-        logger.error(f"Error loading file: {image_path}")
-        raise e
 
 
 # 画像を読み込む。戻り値はnumpy.ndarray,(original width, original height),(crop left, crop top, crop right, crop bottom)
@@ -10206,39 +10151,6 @@ def prepare_optimizer(args, network, accelerator):
     optimizer_train_fn, optimizer_eval_fn = get_optimizer_train_eval_fn(optimizer, args)
 
     return optimizer_name, optimizer_args, optimizer, optimizer_train_fn, optimizer_eval_fn, lr_descriptions, text_encoder_lr
-
-
-# endregion
-
-
-# region 前処理用
-
-
-class ImageLoadingDataset(torch.utils.data.Dataset):
-    def __init__(self, image_paths, alpha=None):
-        self.images = image_paths
-        self.alpha = alpha
-
-    def __len__(self):
-        return len(self.images)
-
-    def __getitem__(self, idx):
-        img_path = self.images[idx]
-
-        try:
-            if self.alpha is None:
-                with Image.open(img_path) as source:
-                    # With no ICC profile, to_srgb can return the lazy source itself.
-                    # Decode and copy its pixels while Pillow still owns the open file.
-                    tensor_pil = transforms.functional.pil_to_tensor(to_srgb(source))
-            else:
-                image = Image.fromarray(load_image(img_path, self.alpha))
-                tensor_pil = transforms.functional.pil_to_tensor(image)
-        except Exception as e:
-            logger.error(f"Could not load image path / 画像を読み込めません: {img_path}, error: {e}")
-            return None
-
-        return (tensor_pil, img_path)
 
 
 # endregion

@@ -1,4 +1,5 @@
 import argparse
+import logging
 import os
 import re
 
@@ -7,20 +8,11 @@ from PIL import Image
 from tqdm import tqdm
 
 import torch
-from library.device_utils import init_ipex, get_preferred_device
-init_ipex()
 
-from transformers import AutoProcessor, AutoModelForCausalLM
-from transformers.generation.utils import GenerationMixin
-
-import library.train_util as train_util
+from library import image_loading
 from library.image_utils import to_srgb
-from library.utils import setup_logging
-setup_logging()
-import logging
-logger = logging.getLogger(__name__)
 
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+logger = logging.getLogger(__name__)
 
 PATTERN_REPLACE = [
     re.compile(r'(has|with|and) the (words?|letters?|name) (" ?[^"]*"|\w+)( ?(is )?(on|in) (the |her |their |him )?\w+)?'),
@@ -78,15 +70,23 @@ def main(args):
     GenerationMixin._prepare_input_ids_for_generation = _prepare_input_ids_for_generation_patch
     """
 
+    # Only the parent process uses the caption model. Spawn workers re-import this file.
+    from library.device_utils import init_ipex
+    from library.utils import setup_logging
+    from transformers import AutoProcessor, AutoModelForCausalLM
+
+    init_ipex()
+    setup_logging()
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     logger.info(f"load images from {args.train_data_dir}")
     train_data_dir_path = Path(args.train_data_dir)
-    image_paths = train_util.glob_images_pathlib(train_data_dir_path, args.recursive)
+    image_paths = image_loading.glob_images_pathlib(train_data_dir_path, args.recursive)
     logger.info(f"found {len(image_paths)} images.")
 
     # できればcacheに依存せず明示的にダウンロードしたい
     logger.info(f"loading GIT: {args.model_id}")
     git_processor = AutoProcessor.from_pretrained(args.model_id)
-    git_model = AutoModelForCausalLM.from_pretrained(args.model_id).to(DEVICE)
+    git_model = AutoModelForCausalLM.from_pretrained(args.model_id).to(device)
     logger.info("GIT loaded")
 
     # captioningする
@@ -94,7 +94,7 @@ def main(args):
         imgs = [im for _, im in path_imgs]
 
         # curr_batch_size[0] = len(path_imgs)
-        inputs = git_processor(images=imgs, return_tensors="pt").to(DEVICE)  # 画像はpil形式
+        inputs = git_processor(images=imgs, return_tensors="pt").to(device)  # 画像はpil形式
         generated_ids = git_model.generate(pixel_values=inputs.pixel_values, max_length=args.max_length)
         captions = git_processor.batch_decode(generated_ids, skip_special_tokens=True)
 
@@ -109,7 +109,7 @@ def main(args):
 
     # 読み込みの高速化のためにDataLoaderを使うオプション
     if args.max_data_loader_n_workers is not None:
-        dataset = train_util.ImageLoadingDataset(image_paths)
+        dataset = image_loading.ImageLoadingDataset(image_paths)
         data = torch.utils.data.DataLoader(
             dataset,
             batch_size=args.batch_size,

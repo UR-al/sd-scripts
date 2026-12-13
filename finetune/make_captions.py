@@ -3,7 +3,6 @@ import glob
 import os
 import json
 import random
-import sys
 
 from pathlib import Path
 from PIL import Image
@@ -11,22 +10,15 @@ from tqdm import tqdm
 import numpy as np
 
 import torch
-from library.device_utils import init_ipex, get_preferred_device
-init_ipex()
 
 from torchvision import transforms
 from torchvision.transforms.functional import InterpolationMode
-sys.path.append(os.path.dirname(__file__))
-from blip.blip import blip_decoder, is_url
-import library.train_util as train_util
+from library.image_loading import glob_images_pathlib
 from library.image_utils import to_srgb
 from library.utils import setup_logging
 setup_logging()
 import logging
 logger = logging.getLogger(__name__)
-
-DEVICE = get_preferred_device()
-
 
 IMAGE_SIZE = 384
 
@@ -73,6 +65,14 @@ def collate_fn_remove_corrupted(batch):
 
 
 def main(args):
+    from library.device_utils import init_ipex, get_preferred_device
+    if __package__:
+        from .blip.blip import blip_decoder, is_url
+    else:
+        from blip.blip import blip_decoder, is_url
+
+    init_ipex()
+    device = get_preferred_device()
     # fix the seed for reproducibility
     seed = args.seed  # + utils.get_rank()
     torch.manual_seed(seed)
@@ -90,18 +90,18 @@ def main(args):
 
     logger.info(f"load images from {args.train_data_dir}")
     train_data_dir_path = Path(args.train_data_dir)
-    image_paths = train_util.glob_images_pathlib(train_data_dir_path, args.recursive)
+    image_paths = glob_images_pathlib(train_data_dir_path, args.recursive)
     logger.info(f"found {len(image_paths)} images.")
 
     logger.info(f"loading BLIP caption: {args.caption_weights}")
     model = blip_decoder(pretrained=args.caption_weights, image_size=IMAGE_SIZE, vit="large", med_config="./blip/med_config.json")
     model.eval()
-    model = model.to(DEVICE)
+    model = model.to(device)
     logger.info("BLIP loaded")
 
     # captioningする
     def run_batch(path_imgs):
-        imgs = torch.stack([im for _, im in path_imgs]).to(DEVICE)
+        imgs = torch.stack([im for _, im in path_imgs]).to(device)
 
         with torch.no_grad():
             if args.beam_search:
