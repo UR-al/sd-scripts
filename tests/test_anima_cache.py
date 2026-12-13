@@ -31,6 +31,9 @@ from torchvision import transforms
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from library.image_utils import to_srgb
 
+# This is a standalone diagnostic with explicit dataset and model paths.
+__test__ = False
+
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff"}
 
 IMAGE_TRANSFORMS = transforms.Compose([

@@ -113,6 +113,7 @@ def test_convert_te_output_for_batch_preserves_bf16():
     assert convert_te_output_for_batch(int_np).dtype == torch.float32  # historical
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA transfers")
 def test_bf16_batch_flows_to_cuda_without_fp32_intermediate():
     """Full batch path: bf16 cache -> stack -> CUDA weight_dtype cast, no fp32 stop."""
     weight_dtype = torch.bfloat16
