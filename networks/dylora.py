@@ -52,7 +52,8 @@ class DyLoRAModule(torch.nn.Module):
 
         self.lora_dim = lora_dim
         self.unit = unit
-        assert self.lora_dim % self.unit == 0, "rank must be a multiple of unit"
+        if self.unit <= 0 or self.lora_dim <= 0 or self.lora_dim % self.unit:
+            raise ValueError("DyLoRA rank must be a positive multiple of unit")
 
         if org_module.__class__.__name__ == "Conv2d":
             in_dim = org_module.in_channels
@@ -62,7 +63,7 @@ class DyLoRAModule(torch.nn.Module):
             out_dim = org_module.out_features
 
         if type(alpha) == torch.Tensor:
-            alpha = alpha.detach().float().numpy()  # without casting, bf16 causes error
+            alpha = float(alpha.detach())
         alpha = self.lora_dim if alpha is None or alpha == 0 else alpha
         self.scale = alpha / self.lora_dim
         self.register_buffer("alpha", torch.tensor(alpha))  # 定数として扱える
@@ -106,23 +107,20 @@ class DyLoRAModule(torch.nn.Module):
     def forward(self, x):
         result = self.org_forward(x)
 
-        # specify the dynamic rank
-        trainable_rank = random.randint(0, self.lora_dim - 1)
-        trainable_rank = trainable_rank - trainable_rank % self.unit  # make sure the rank is a multiple of unit
-
-        # 一部のパラメータを固定して、残りのパラメータを学習する
-        for i in range(0, trainable_rank):
-            self.lora_A[i].requires_grad = False
-            self.lora_B[i].requires_grad = False
-        for i in range(trainable_rank, trainable_rank + self.unit):
-            self.lora_A[i].requires_grad = True
-            self.lora_B[i].requires_grad = True
-        for i in range(trainable_rank + self.unit, self.lora_dim):
-            self.lora_A[i].requires_grad = False
-            self.lora_B[i].requires_grad = False
-
-        lora_A = torch.cat(tuple(self.lora_A), dim=0)
-        lora_B = torch.cat(tuple(self.lora_B), dim=1)
+        if self.multiplier == 0:
+            return result
+        if self.training:
+            start = random.randint(0, self.lora_dim - 1)
+            start -= start % self.unit
+            end = start + self.unit
+            # Detach this forward’s inactive slices only. Do not change leaf flags shared by
+            # earlier microbatches, rematerialized forwards, or the optimizer.
+            lora_A = torch.cat([p if start <= i < end else p.detach() for i, p in enumerate(self.lora_A)], dim=0)
+            lora_B = torch.cat([p if start <= i < end else p.detach() for i, p in enumerate(self.lora_B)], dim=1)
+        else:
+            end = self.lora_dim
+            lora_A = torch.cat(tuple(self.lora_A), dim=0)
+            lora_B = torch.cat(tuple(self.lora_B), dim=1)
 
         # calculate with lora_A and lora_B
         if self.is_conv2d_3x3:
@@ -140,7 +138,7 @@ class DyLoRAModule(torch.nn.Module):
                 ab = ab.transpose(1, 2).reshape(ab.size(0), -1, *x.size()[2:])  # (N, H*W, C) -> (N, C, H, W)
 
         # 最後の項は、低rankをより大きくするためのスケーリング（じゃないかな）
-        result = result + ab * self.scale * math.sqrt(self.lora_dim / (trainable_rank + self.unit))
+        result = result + ab * self.scale * math.sqrt(self.lora_dim / end) * self.multiplier
 
         # NOTE weightに加算してからlinear/conv2dを呼んだほうが速いかも
         return result
@@ -158,44 +156,32 @@ class DyLoRAModule(torch.nn.Module):
         if self.is_conv2d and not self.is_conv2d_3x3:
             lora_B_weight = lora_B_weight.unsqueeze(-1).unsqueeze(-1)
 
-        sd[self.lora_name + ".lora_down.weight"] = lora_A_weight if keep_vars else lora_A_weight.detach()
-        sd[self.lora_name + ".lora_up.weight"] = lora_B_weight if keep_vars else lora_B_weight.detach()
-
-        i = 0
-        while True:
-            key_a = f"{self.lora_name}.lora_A.{i}"
-            key_b = f"{self.lora_name}.lora_B.{i}"
-            if key_a in sd:
-                sd.pop(key_a)
-                sd.pop(key_b)
-            else:
-                break
-            i += 1
+        sd[prefix + "lora_down.weight"] = lora_A_weight if keep_vars else lora_A_weight.detach()
+        sd[prefix + "lora_up.weight"] = lora_B_weight if keep_vars else lora_B_weight.detach()
+        for i in range(self.lora_dim):
+            sd.pop(f"{prefix}lora_A.{i}")
+            sd.pop(f"{prefix}lora_B.{i}")
         return sd
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
-        # 通常のLoRAと同じstate dictを読み込めるようにする：この方法はchatGPTに聞いた
-        lora_A_weight = state_dict.pop(self.lora_name + ".lora_down.weight", None)
-        lora_B_weight = state_dict.pop(self.lora_name + ".lora_up.weight", None)
-
-        if lora_A_weight is None or lora_B_weight is None:
-            if strict:
-                raise KeyError(f"{self.lora_name}.lora_down/up.weight is not found")
-            else:
+        # Accept packed LoRA files, including legacy direct module exports with a name but no parent prefix.
+        name = prefix if prefix or "lora_down.weight" in state_dict else self.lora_name + "."
+        down = state_dict.pop(name + "lora_down.weight", None)
+        up = state_dict.pop(name + "lora_up.weight", None)
+        if down is not None or up is not None:
+            if down is None or up is None or down.ndim < 2 or up.ndim < 2 or (
+                down.shape[0] != self.lora_dim or up.shape[1] != self.lora_dim
+            ):
+                error_msgs.append(f"{self.lora_name} requires both LoRA weights at rank {self.lora_dim}")
                 return
-
-        if self.is_conv2d and not self.is_conv2d_3x3:
-            lora_A_weight = lora_A_weight.squeeze(-1).squeeze(-1)
-            lora_B_weight = lora_B_weight.squeeze(-1).squeeze(-1)
-
-        state_dict.update(
-            {f"{self.lora_name}.lora_A.{i}": nn.Parameter(lora_A_weight[i].unsqueeze(0)) for i in range(lora_A_weight.size(0))}
-        )
-        state_dict.update(
-            {f"{self.lora_name}.lora_B.{i}": nn.Parameter(lora_B_weight[:, i].unsqueeze(1)) for i in range(lora_B_weight.size(1))}
-        )
-
+            if self.is_conv2d and not self.is_conv2d_3x3 and down.ndim == up.ndim == 4:
+                down = down.squeeze(-1).squeeze(-1)
+                up = up.squeeze(-1).squeeze(-1)
+            for i in range(self.lora_dim):
+                state_dict[f"{prefix}lora_A.{i}"] = down[i:i + 1]
+                state_dict[f"{prefix}lora_B.{i}"] = up[:, i:i + 1]
         super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
+        self.scale = (float(self.alpha) or self.lora_dim) / self.lora_dim
 
 
 def create_network(
@@ -223,9 +209,7 @@ def create_network(
             conv_alpha = None
         else:
             assert conv_dim == network_dim, "conv_dim must be same as network_dim"
-            if conv_alpha is None:
-                conv_alpha = 1.0
-            else:
+            if conv_alpha is not None:
                 conv_alpha = float(conv_alpha)
 
     if unit is not None:
@@ -240,6 +224,7 @@ def create_network(
         lora_dim=network_dim,
         alpha=network_alpha,
         apply_to_conv=conv_dim is not None,
+        conv_alpha=conv_alpha,
         unit=unit,
         varbose=True,
     )
@@ -264,7 +249,7 @@ def create_network_from_weights(multiplier, file, vae, text_encoder, unet, weigh
 
             weights_sd = load_file(file)
         else:
-            weights_sd = torch.load(file, map_location="cpu")
+            weights_sd = torch.load(file, map_location="cpu", weights_only=True)
 
     # get dim/alpha mapping
     modules_dim = {}
@@ -284,13 +269,16 @@ def create_network_from_weights(multiplier, file, vae, text_encoder, unet, weigh
     # support old LoRA without alpha
     for key in modules_dim.keys():
         if key not in modules_alpha:
-            modules_alpha = modules_dim[key]
+            modules_alpha[key] = modules_dim[key]
 
     module_class = DyLoRAModule
 
     network = DyLoRANetwork(
-        text_encoder, unet, multiplier=multiplier, modules_dim=modules_dim, modules_alpha=modules_alpha, module_class=module_class
+        text_encoder, unet, multiplier=multiplier, modules_dim=modules_dim, modules_alpha=modules_alpha,
+        module_class=module_class, unit=int(kwargs.get("unit", 1))
     )
+    if for_inference:
+        network.eval()
     return network, weights_sd
 
 
@@ -314,6 +302,7 @@ class DyLoRANetwork(torch.nn.Module):
         unit=1,
         module_class=DyLoRAModule,
         varbose=False,
+        conv_alpha=None,
     ) -> None:
         super().__init__()
         self.multiplier = multiplier
@@ -359,7 +348,7 @@ class DyLoRANetwork(torch.nn.Module):
                             else:
                                 if is_linear or is_conv2d_1x1 or apply_to_conv:
                                     dim = self.lora_dim
-                                    alpha = self.alpha
+                                    alpha = conv_alpha if is_conv2d and not is_conv2d_1x1 and conv_alpha is not None else self.alpha
 
                             if dim is None or dim == 0:
                                 continue
@@ -387,7 +376,7 @@ class DyLoRANetwork(torch.nn.Module):
         logger.info(f"create LoRA for Text Encoder: {len(self.text_encoder_loras)} modules.")
 
         # extend U-Net target modules if conv2d 3x3 is enabled, or load from weights
-        target_modules = DyLoRANetwork.UNET_TARGET_REPLACE_MODULE
+        target_modules = DyLoRANetwork.UNET_TARGET_REPLACE_MODULE.copy()
         if modules_dim is not None or self.apply_to_conv:
             target_modules += DyLoRANetwork.UNET_TARGET_REPLACE_MODULE_CONV2D_3X3
 
@@ -413,7 +402,7 @@ class DyLoRANetwork(torch.nn.Module):
 
             weights_sd = load_file(file)
         else:
-            weights_sd = torch.load(file, map_location="cpu")
+            weights_sd = torch.load(file, map_location="cpu", weights_only=True)
 
         info = self.load_state_dict(weights_sd, False)
         return info
@@ -431,7 +420,7 @@ class DyLoRANetwork(torch.nn.Module):
 
         for lora in self.text_encoder_loras + self.unet_loras:
             lora.apply_to()
-            self.add_module(lora.lora_name, lora)
+            self.add_module(lora.lora_name, lora.train(self.training))
 
     """
     def merge_to(self, text_encoder, unet, weights_sd, dtype, device):

@@ -937,7 +937,7 @@ class LoRANetwork(torch.nn.Module):
         logger.info(f"create LoRA for Text Encoder: {len(self.text_encoder_loras)} modules.")
 
         # extend U-Net target modules if conv2d 3x3 is enabled, or load from weights
-        target_modules = LoRANetwork.UNET_TARGET_REPLACE_MODULE
+        target_modules = LoRANetwork.UNET_TARGET_REPLACE_MODULE.copy()
         if modules_dim is not None or (self.conv_lora_dim is not None and self.conv_lora_dim != 0) or conv_block_dims is not None:
             target_modules += LoRANetwork.UNET_TARGET_REPLACE_MODULE_CONV2D_3X3
 
