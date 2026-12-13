@@ -69,7 +69,7 @@ def _cdf_intervals(args, j):
 def _load_head(rel, name, package, **bind):
     try:
         src = subprocess.run(["git", "show", f"{HEAD_COMMIT}:{rel}"], cwd=REPO, capture_output=True, encoding="utf-8",
-                             check=True).stdout
+                             check=True, env=os.environ.copy()).stdout
     except (OSError, subprocess.CalledProcessError) as e:
         pytest.skip(f"git show {HEAD_COMMIT}:{rel} is not available: {e}")
     mod = types.ModuleType(f"library._head1203_moss_{name}")

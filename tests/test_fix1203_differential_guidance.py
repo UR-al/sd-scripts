@@ -32,7 +32,7 @@ def baseline_train_network(tmp_path_factory):
     """train_network.py of BASE_COMMIT as its own module (it uses the current library)."""
     try:
         src = subprocess.run(["git", "show", f"{BASE_COMMIT}:train_network.py"], cwd=REPO, capture_output=True,
-                             check=True).stdout
+                             check=True, env=os.environ.copy()).stdout
     except (OSError, subprocess.CalledProcessError):
         pytest.skip(f"commit {BASE_COMMIT} is not available")
     path = tmp_path_factory.mktemp("baseline") / f"train_network_{BASE_COMMIT}.py"

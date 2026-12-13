@@ -61,7 +61,7 @@ ANIMA_SET_VALUES = {
 def _load_baseline(name, tmp_path_factory):
     try:
         src = subprocess.run(["git", "show", f"{BASE_COMMIT}:{name}.py"], cwd=REPO, capture_output=True,
-                             check=True).stdout
+                             check=True, env=os.environ.copy()).stdout
     except (OSError, subprocess.CalledProcessError):
         pytest.skip(f"commit {BASE_COMMIT} is not available")
     path = tmp_path_factory.mktemp("baseline") / f"{name}_{BASE_COMMIT}.py"
