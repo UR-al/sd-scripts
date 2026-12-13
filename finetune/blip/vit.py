@@ -13,12 +13,26 @@ import torch.nn as nn
 import torch.nn.functional as F
 from functools import partial
 
-from timm.models.vision_transformer import _cfg, PatchEmbed
-from timm.models.registry import register_model
-from timm.models.layers import trunc_normal_, DropPath
-from timm.models.helpers import named_apply, adapt_input_conv
+from torch.nn.init import trunc_normal_
+from torchvision.ops import StochasticDepth
 
-from fairscale.nn.checkpoint.checkpoint_activations import checkpoint_wrapper
+
+class PatchEmbed(nn.Module):
+    """Non-overlapping BLIP patches, preserving the checkpoint's patch_embed.proj keys."""
+
+    def __init__(self, img_size, patch_size, in_chans, embed_dim):
+        super().__init__()
+        self.img_size = (img_size, img_size) if isinstance(img_size, int) else tuple(img_size)
+        self.proj = nn.Conv2d(in_chans, embed_dim, kernel_size=patch_size, stride=patch_size)
+        self.patch_size = self.proj.kernel_size
+        self.grid_size = tuple(side // width for side, width in zip(self.img_size, self.patch_size))
+        self.num_patches = self.grid_size[0] * self.grid_size[1]
+
+    def forward(self, image):
+        if image.shape[-2:] != self.img_size:
+            raise ValueError(f"BLIP expects image size {self.img_size}, got {tuple(image.shape[-2:])}")
+        return self.proj(image).flatten(2).transpose(1, 2)
+
 
 class Mlp(nn.Module):
     """ MLP as used in Vision Transformer, MLP-Mixer and related networks
@@ -95,12 +109,14 @@ class Block(nn.Module):
         self.attn = Attention(
             dim, num_heads=num_heads, qkv_bias=qkv_bias, qk_scale=qk_scale, attn_drop=attn_drop, proj_drop=drop)
         # NOTE: drop path for stochastic depth, we shall see if this is better than dropout here
-        self.drop_path = DropPath(drop_path) if drop_path > 0. else nn.Identity()
+        self.drop_path = StochasticDepth(drop_path, mode="row") if drop_path > 0. else nn.Identity()
         self.norm2 = norm_layer(dim)
         mlp_hidden_dim = int(dim * mlp_ratio)
         self.mlp = Mlp(in_features=dim, hidden_features=mlp_hidden_dim, act_layer=act_layer, drop=drop)
 
         if use_grad_checkpointing:
+            from fairscale.nn.checkpoint.checkpoint_activations import checkpoint_wrapper
+
             self.attn = checkpoint_wrapper(self.attn)
             self.mlp = checkpoint_wrapper(self.mlp)
 
@@ -203,6 +219,14 @@ def _load_weights(model: VisionTransformer, checkpoint_path: str, prefix: str = 
     """ Load weights from .npz checkpoints for official Google Brain Flax implementation
     """
     import numpy as np
+
+    def adapt_input_conv(channels, weight):
+        if channels == weight.shape[1]:
+            return weight
+        # Only nonstandard Flax checkpoints need channel conversion.
+        from timm.models.helpers import adapt_input_conv as convert
+
+        return convert(channels, weight)
 
     def _n2p(w, t=True):
         if w.ndim == 4 and w.shape[0] == w.shape[1] == w.shape[2] == 1:

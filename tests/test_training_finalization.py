@@ -2,7 +2,7 @@
 import ast
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -52,22 +52,15 @@ def test_sdxl_saves_edm2_after_teardown(tmp_path):
     model.save_weights.assert_called_once_with(str(tmp_path / "last_edm2.safetensors"), torch.float32, None)
 
 
-def test_blip_resizes_google_checkpoint_positions():
-    # The old BLIP captioner has optional timm and fairscale dependencies. Run the independent resize/load helpers.
-    tree = ast.parse((ROOT / "finetune/blip/vit.py").read_text(encoding="utf-8"))
-    funcs = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in {"_load_weights", "interpolate_pos_embed"}]
-    ns = dict(torch=torch, VisionTransformer=object, adapt_input_conv=lambda channels, value: value)
-    exec(compile(ast.Module(funcs, type_ignores=[]), "blip_weights", "exec"), ns)
-    model = SimpleNamespace(
-        patch_embed=SimpleNamespace(proj=torch.nn.Conv2d(3, 4, 2), grid_size=(3, 3), num_patches=9),
-        cls_token=torch.zeros(1, 1, 4), pos_embed=torch.zeros(1, 10, 4),
-        blocks=torch.nn.Sequential(), norm=torch.nn.LayerNorm(4),
-    )
+def test_blip_resizes_google_checkpoint_positions(tmp_path):
+    from finetune.blip.vit import VisionTransformer
+
+    model = VisionTransformer(img_size=6, patch_size=2, embed_dim=4, depth=0, num_heads=1)
     original = np.arange(20, dtype=np.float32).reshape(1, 5, 4)
     weights = {"embedding/kernel": np.ones((2, 2, 3, 4)), "embedding/bias": np.zeros(4),
                "cls": np.ones((1, 1, 4)), "Transformer/posembed_input/pos_embedding": original,
                "Transformer/encoder_norm/scale": np.ones(4), "Transformer/encoder_norm/bias": np.zeros(4)}
-    with patch.object(np, "load", return_value=weights):
-        ns["_load_weights"](model, "mock.npz")
+    np.savez(tmp_path / "small.npz", **weights)
+    model.load_pretrained(str(tmp_path / "small.npz"))
     torch.testing.assert_close(model.pos_embed[0, 0], torch.from_numpy(original[0, 0]))
     assert model.pos_embed[0, -1].sum() > 0

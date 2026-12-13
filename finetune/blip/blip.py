@@ -5,9 +5,6 @@
  * For full license text, see LICENSE.txt file in the repo root or https://opensource.org/licenses/BSD-3-Clause
  * By Junnan Li
 '''
-import warnings
-warnings.filterwarnings("ignore")
-
 # from models.vit import VisionTransformer, interpolate_pos_embed
 # from models.med import BertConfig, BertModel, BertLMHeadModel
 from .vit import VisionTransformer, interpolate_pos_embed
@@ -20,7 +17,6 @@ import torch.nn.functional as F
 
 import os
 from urllib.parse import urlparse
-from timm.models.hub import download_cached_file
 from library.utils import setup_logging
 setup_logging()
 import logging
@@ -221,8 +217,7 @@ def is_url(url_or_filename):
 
 def load_checkpoint(model,url_or_filename):
     if is_url(url_or_filename):
-        cached_file = download_cached_file(url_or_filename, check_hash=False, progress=True)
-        checkpoint = torch.load(cached_file, map_location='cpu') 
+        checkpoint = torch.hub.load_state_dict_from_url(url_or_filename, map_location="cpu", weights_only=True)
     elif os.path.isfile(url_or_filename):        
         checkpoint = torch.load(url_or_filename, map_location='cpu') 
     else:
