@@ -13,7 +13,6 @@ host step divides it out. Checks:
 
 Run: CUDA_VISIBLE_DEVICES=-1 venv_t214/Scripts/python.exe -B -m pytest tests/test_moss_ft_train_fp16_e2e.py -q -p no:cacheprovider
 """
-import logging
 import os
 import types
 
@@ -41,16 +40,6 @@ def run(env, out, *extra, scaled):
         E.run(env, out, *E.ADAMW, *extra, loaded=loaded, logs=logs)
     model, pool, slots = loaded[0]
     return types.SimpleNamespace(out=out, logs=logs, steps=E.by_step(logs), model=model, pool=pool, slots=slots)
-
-
-@pytest.fixture(scope="module", autouse=True)
-def _restore_logging():
-    """train() resets the logging set-up (root level and handlers); later test files expect pytest's."""
-    root = logging.getLogger()
-    level, handlers = root.level, list(root.handlers)
-    yield
-    root.setLevel(level)
-    root.handlers[:] = handlers
 
 
 # Each straight run gets its own copy of the files: a run that writes the caches draws other random numbers before its

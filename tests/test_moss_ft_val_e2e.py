@@ -45,23 +45,6 @@ CACHED = ("--cache_text_encoder_outputs", "--cache_text_encoder_outputs_to_disk"
 IMAGES_SEEN = {0: 0, 1: 2, 2: 4, 3: 5, 4: 7, 5: 9, 6: 10}  # windows of 2, 2, 1 images per epoch
 
 
-@pytest.fixture(autouse=True)
-def restore_logging():
-    """moss_train.train calls setup_logging(reset=True); later caplog tests need pytest's root handlers back."""
-    import logging
-
-    root = logging.getLogger()
-    level, handlers = root.level, list(root.handlers)
-    yield
-    for handler in list(root.handlers):
-        if handler not in handlers:
-            root.removeHandler(handler)
-    for handler in handlers:
-        if handler not in root.handlers:
-            root.addHandler(handler)
-    root.setLevel(level)
-
-
 def write_val_set(root, name="val.toml", extra_dataset_lines=()):
     images = root / "val_images"
     if not images.exists():

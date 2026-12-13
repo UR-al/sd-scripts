@@ -35,24 +35,6 @@ def flags(kind, period=2):
             ft_args.carousel_flag("period"), str(period), ft_args.carousel_flag("seed"), "7")
 
 
-@pytest.fixture(autouse=True)
-def restore_logging():
-    """moss_train.train calls setup_logging(reset=True): it drops pytest's root handlers and sets the root level to
-    INFO, which later tests in the same process (caplog checks of test_moss_ft_state.py) would see."""
-    import logging
-
-    root = logging.getLogger()
-    level, handlers = root.level, list(root.handlers)
-    yield
-    for handler in list(root.handlers):
-        if handler not in handlers:
-            root.removeHandler(handler)
-    for handler in handlers:
-        if handler not in root.handlers:
-            root.addHandler(handler)
-    root.setLevel(level)
-
-
 @pytest.fixture(scope="module")
 def env(tmp_path_factory):
     return write_files(tmp_path_factory.mktemp("moss_ft_carousel_e2e"))

@@ -649,6 +649,9 @@ def test_resume_continues_a_non_phase_scheduler(tmp_path, caplog, case):
     _perturb_rng()
     resumed = Run(base_path, args)
     try:
+        # The earlier save logs at INFO when pytest runs with --log-level=INFO.
+        # Only the load below is expected to be free of warnings.
+        caplog.clear()
         with caplog.at_level(logging.WARNING, logger="library.moss.ft_state"):
             resumed.load(path)
         assert not [r for r in caplog.records if r.name == "library.moss.ft_state"], caplog.text

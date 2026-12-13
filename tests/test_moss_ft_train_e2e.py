@@ -26,6 +26,7 @@ first window exact); fp32 compute (mixed_precision "no"), deterministic.
 Run: CUDA_VISIBLE_DEVICES=-1 venv_t214/Scripts/python.exe -B -m pytest tests/test_moss_ft_train_e2e.py -q -p no:cacheprovider
 """
 import json
+import logging
 import math
 import os
 import shutil
@@ -190,16 +191,25 @@ def reset_process_singletons():
         cls._strategy = None
 
 
+def train_isolated(args):
+    """Keep train()'s process-wide logging reset local to this run, including failed runs."""
+    root = logging.getLogger()
+    level, handlers = root.level, root.handlers.copy()
+    reset_process_singletons()
+    try:
+        moss_train.train(args)
+    finally:
+        root.handlers[:] = handlers
+        root.setLevel(level)
+        reset_process_singletons()
+
+
 def run(env, out_dir, *extra, loaded=None, logs=None):
     """train(args) as a fresh process would run it: a new args object, the process-wide singletons reset."""
     args = make_args(env, out_dir, *extra)
     with pytest.MonkeyPatch.context() as mp:
         patch_stand_ins(mp, loaded, logs)
-        reset_process_singletons()
-        try:
-            moss_train.train(args)
-        finally:
-            reset_process_singletons()
+        train_isolated(args)
     return args
 
 

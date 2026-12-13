@@ -89,11 +89,7 @@ def run(env, out_dir, *extra, loaded=None, logs=None, sample=False):
     args = moss_train.setup_parser().parse_args(argv)
     with pytest.MonkeyPatch.context() as mp:
         patch(mp, loaded, logs)
-        E.reset_process_singletons()
-        try:
-            moss_train.train(args)
-        finally:
-            E.reset_process_singletons()
+        E.train_isolated(args)
     return args
 
 
