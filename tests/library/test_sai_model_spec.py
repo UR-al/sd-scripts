@@ -1,9 +1,34 @@
 """Tests for sai_model_spec module."""
 
-import pytest
+import os
+import subprocess
 import time
 
+import pytest
+
 from library import sai_model_spec
+
+
+def test_metadata_git_queries_keep_empty_environment_values(monkeypatch):
+    """On Windows an environment reset can lose empty values for inherited child processes."""
+    from library import train_util
+
+    revision = "a8" * 20
+    # Model a restored Python environment without changing the process environment.
+    restored = {**os.environ, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "user.name", "GIT_CONFIG_VALUE_0": ""}
+    monkeypatch.setattr(os, "environ", restored)
+
+    def git(args, **kwargs):
+        assert args == ["git", "rev-parse", "HEAD"]
+        if kwargs.get("env", {}).get("GIT_CONFIG_VALUE_0") != "":
+            raise subprocess.CalledProcessError(128, args)
+        output = revision + "\n"
+        return subprocess.CompletedProcess(args, 0, stdout=output if kwargs.get("text") else output.encode())
+
+    with monkeypatch.context() as m:
+        m.setattr(subprocess, "run", git)
+        actual = train_util.get_git_revision_hash(), sai_model_spec.get_implementation_version()
+    assert actual == (revision, f"sd-scripts/{revision}")
 
 
 class MockArgs:

@@ -5139,7 +5139,10 @@ def addnet_hash_safetensors(b):
 
 def get_git_revision_hash() -> str:
     try:
-        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=os.path.dirname(__file__)).decode("ascii").strip()
+        # On Windows a restored environment can omit empty GIT_CONFIG_VALUE_* entries in child processes.
+        return subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=os.path.dirname(__file__), env=os.environ.copy()
+        ).decode("ascii").strip()
     except:
         return "(unknown)"
 

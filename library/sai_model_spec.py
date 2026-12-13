@@ -277,6 +277,7 @@ def get_implementation_version() -> str:
             ["git", "rev-parse", "HEAD"],
             capture_output=True,
             text=True,
+            env=os.environ.copy(),  # Preserve empty Git config values after a Windows environment reset.
             cwd=os.path.dirname(os.path.dirname(__file__)),  # Go up to sd-scripts root
             timeout=5,
         )
