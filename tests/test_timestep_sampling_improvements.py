@@ -1,4 +1,4 @@
-"""Tests for timestep sampling improvements (CUDA).
+"""Tests for timestep sampling improvements.
 
 Covers:
 - Sobol draw_base2 alignment in _QMCSequenceManager (padding keeps every
@@ -10,7 +10,7 @@ Covers:
 - Antithetic noise pairing (--antithetic_noise_pairing):
   apply_antithetic_noise_pairing / maybe_apply_antithetic_noise_pairing.
 
-All torch tensors are created on CUDA per project convention.
+Use CUDA when visible and CPU otherwise.
 """
 
 import argparse
@@ -28,7 +28,7 @@ from library.custom_train_functions import (
     maybe_apply_antithetic_noise_pairing,
 )
 
-DEVICE = torch.device("cuda")
+from tests._math_device import DEVICE
 
 
 @pytest.fixture(autouse=True)
@@ -89,7 +89,7 @@ class TestSobolBase2Alignment:
     def test_points_in_unit_interval_on_device(self):
         mgr = _QMCSequenceManager(method="sobol", seed=1, rank=0)
         pts = mgr.draw(32, device=DEVICE)
-        assert pts.device.type == "cuda"
+        assert pts.device.type == DEVICE.type
         assert pts.dtype == torch.float32
         assert torch.all(pts >= 0.0) and torch.all(pts < 1.0)
 

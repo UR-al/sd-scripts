@@ -1,4 +1,4 @@
-"""CUDA tests for QMC timestep sampling improvements.
+"""Tests for QMC timestep sampling improvements.
 
 Covers:
 - DDP rank-offset (disjoint slices across ranks)
@@ -8,7 +8,7 @@ Covers:
 - draw_base2 for power-of-2 batch sizes
 - n <= 0 guard in draw()
 
-All tensor tests run on CUDA per project policy.
+Use CUDA when visible and CPU otherwise.
 """
 
 import pytest
@@ -19,7 +19,7 @@ from library.custom_train_functions import (
     _QMCSequenceManager,
 )
 
-DEVICE = torch.device("cuda")
+from tests._math_device import DEVICE
 
 
 # ---------------------------------------------------------------------------

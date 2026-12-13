@@ -1,4 +1,4 @@
-"""CUDA tests for token-level hard mining and antithetic sigma sampling.
+"""Tests for token-level hard mining and antithetic sigma sampling.
 
 Covers:
 - library.custom_train_functions.compute_antithetic_sigmas
@@ -7,7 +7,7 @@ Covers:
 - library.train_util.get_noise_noisy_latents_and_timesteps (flow antithetic path)
 - library.flux_train_utils.compute_density_for_timestep_sampling (antithetic flag)
 
-All tensor tests run on CUDA per project policy.
+Use CUDA when visible and CPU otherwise.
 """
 
 import argparse
@@ -31,7 +31,7 @@ from library.flux_train_utils import (
 )
 from library.train_util import get_noise_noisy_latents_and_timesteps
 
-DEVICE = torch.device("cuda")
+from tests._math_device import DEVICE
 
 
 # ---------------------------------------------------------------------------
@@ -62,11 +62,13 @@ class TestAntitheticSigmas:
         logits = torch.logit(s.clamp(1e-7, 1 - 1e-7))
         for i in range(4):
             assert logits[i].item() + logits[i + 4].item() == pytest.approx(0.0, abs=1e-5)
-        # |logit| must not exceed what the base normal draw * scale produced; check
-        # scale consistency: logits / scale must be a valid (z, -z) pair
-        z = logits / scale
-        for i in range(4):
-            assert z[i].item() == pytest.approx(-z[i + 4].item(), abs=1e-6)
+        # Replaying the base draws checks the scale directly. Inverting a
+        # saturated fp32 sigmoid magnifies rounding error in the tails.
+        torch.manual_seed(0)
+        base = torch.normal(0., 1., size=(4,), device=DEVICE)
+        expected = torch.sigmoid(torch.cat((base, -base)) * scale)
+        torch.testing.assert_close(s, expected, rtol=0., atol=1.e-7)
+        torch.testing.assert_close(s[:4] + s[4:], torch.ones_like(base), rtol=0., atol=1.e-7)
 
     def test_odd_batch_size(self):
         torch.manual_seed(0)
@@ -533,15 +535,18 @@ class TestBatchSizeOne:
 # ---------------------------------------------------------------------------
 
 class TestDevicePlacement:
+    @pytest.mark.skipif(DEVICE.type != "cuda", reason="Requires CUDA device placement")
     def test_density_generated_on_cuda(self):
         """When device=cuda is passed, the result must live on cuda."""
         u = compute_density_for_timestep_sampling("uniform", 8, device=DEVICE)
         assert u.device.type == "cuda"
 
+    @pytest.mark.skipif(DEVICE.type != "cuda", reason="Requires CUDA device placement")
     def test_density_logit_normal_on_cuda(self):
         u = compute_density_for_timestep_sampling("logit_normal", 8, logit_mean=0.0, logit_std=1.0, device=DEVICE)
         assert u.device.type == "cuda"
 
+    @pytest.mark.skipif(DEVICE.type != "cuda", reason="Requires CUDA device placement")
     def test_density_mode_on_cuda(self):
         u = compute_density_for_timestep_sampling("mode", 8, mode_scale=1.29, device=DEVICE)
         assert u.device.type == "cuda"
@@ -636,7 +641,7 @@ class TestQMCSequenceManager:
         mgr = _QMCSequenceManager(method="sobol", seed=42)
         pts = mgr.draw(8, device=DEVICE)
         assert pts.shape == (8,)
-        assert pts.device.type == "cuda"
+        assert pts.device.type == DEVICE.type
         assert (pts >= 0).all() and (pts <= 1).all()
 
     def test_halton_basic_draw(self):
@@ -644,7 +649,7 @@ class TestQMCSequenceManager:
         mgr = _QMCSequenceManager(method="halton", seed=42)
         pts = mgr.draw(8, device=DEVICE)
         assert pts.shape == (8,)
-        assert pts.device.type == "cuda"
+        assert pts.device.type == DEVICE.type
         assert (pts >= 0).all() and (pts <= 1).all()
 
     def test_sobol_advances_across_draws(self):
@@ -672,14 +677,14 @@ class TestQMCDensity:
         """Sobol-based uniform density must produce values in [0,1]."""
         u = compute_density_for_timestep_sampling("uniform", 8, qmc="sobol", qmc_seed=0, device=DEVICE)
         assert u.shape == (8,)
-        assert u.device.type == "cuda"
+        assert u.device.type == DEVICE.type
         assert (u >= 0).all() and (u <= 1).all()
 
     def test_halton_uniform_in_range(self):
         """Halton-based uniform density must produce values in [0,1]."""
         u = compute_density_for_timestep_sampling("uniform", 8, qmc="halton", qmc_seed=0, device=DEVICE)
         assert u.shape == (8,)
-        assert u.device.type == "cuda"
+        assert u.device.type == DEVICE.type
         assert (u >= 0).all() and (u <= 1).all()
 
     def test_sobol_logit_normal_in_range(self):

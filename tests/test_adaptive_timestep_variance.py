@@ -17,7 +17,7 @@ Each end-to-end test runs both configurations through identical simulated traini
 Assertions use loose bounds so the tests act as regression guards; the printed
 tables (run with ``pytest -s``) are the primary output.
 
-Requires CUDA (per project test policy).
+Runs on CUDA when visible and on CPU in CPU-only runs.
 """
 
 import math
@@ -25,6 +25,8 @@ import math
 import pytest
 import torch
 import torch.nn as nn
+
+from tests._math_device import DEVICE
 from unittest.mock import MagicMock
 
 from library.adaptive_timestep_sampler import (
@@ -42,7 +44,7 @@ T = 100  # small timestep count for fast sweeps
 
 @pytest.fixture
 def device():
-    return torch.device("cuda")
+    return DEVICE
 
 
 def _make_scheduler(device, T=T):

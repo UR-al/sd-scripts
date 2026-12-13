@@ -5,10 +5,11 @@ from library.flux_train_utils import get_noisy_model_input_and_timesteps
 from library.sd3_train_utils import FlowMatchEulerDiscreteScheduler
 
 
-@pytest.fixture
-def cuda_device():
-    assert torch.cuda.is_available(), "CUDA must be available for testing"
-    return torch.device("cuda")
+@pytest.fixture(params=["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="Requires CUDA device placement"
+))])
+def target_device(request):
+    return torch.device(request.param)
 
 
 @pytest.fixture
@@ -23,7 +24,7 @@ def flow_scheduler():
     "timestep_sampling",
     ["sigma", "uniform", "sigmoid", "shift", "flux_shift", "hump"],
 )
-def test_get_noisy_model_input_and_timesteps_cuda(cuda_device, flow_scheduler, timestep_sampling):
+def test_get_noisy_model_input_and_timesteps_on_device(target_device, flow_scheduler, timestep_sampling):
     args = argparse.Namespace(
         timestep_sampling=timestep_sampling,
         weighting_scheme="uniform",
@@ -38,21 +39,21 @@ def test_get_noisy_model_input_and_timesteps_cuda(cuda_device, flow_scheduler, t
     )
 
     bsz = 4
-    latents = torch.randn(bsz, 16, 32, 32, device=cuda_device, dtype=torch.float32)
-    noise = torch.randn(bsz, 16, 32, 32, device=cuda_device, dtype=torch.float32)
+    latents = torch.randn(bsz, 16, 32, 32, device=target_device, dtype=torch.float32)
+    noise = torch.randn(bsz, 16, 32, 32, device=target_device, dtype=torch.float32)
 
     noisy_input, timesteps, sigmas = get_noisy_model_input_and_timesteps(
         args=args,
         noise_scheduler=flow_scheduler,
         latents=latents,
         noise=noise,
-        device=cuda_device,
+        device=target_device,
         dtype=torch.float32,
     )
 
-    assert noisy_input.device.type == "cuda"
-    assert timesteps.device.type == "cuda"
-    assert sigmas.device.type == "cuda"
+    assert noisy_input.device.type == target_device.type
+    assert timesteps.device.type == target_device.type
+    assert sigmas.device.type == target_device.type
     assert noisy_input.shape == latents.shape
     assert timesteps.shape == (bsz,)
     assert sigmas.shape == (bsz, 1, 1, 1)
@@ -65,7 +66,7 @@ def test_get_noisy_model_input_and_timesteps_cuda(cuda_device, flow_scheduler, t
     "variance_reduction",
     ["antithetic", "stratified", "qmc"],
 )
-def test_get_noisy_model_input_and_timesteps_cuda_variance_reduction(cuda_device, flow_scheduler, variance_reduction):
+def test_get_noisy_model_input_and_timesteps_on_device_variance_reduction(target_device, flow_scheduler, variance_reduction):
     args = argparse.Namespace(
         timestep_sampling="sigma",
         weighting_scheme="logit_normal",
@@ -84,21 +85,21 @@ def test_get_noisy_model_input_and_timesteps_cuda_variance_reduction(cuda_device
     )
 
     bsz = 4
-    latents = torch.randn(bsz, 16, 32, 32, device=cuda_device, dtype=torch.float32)
-    noise = torch.randn(bsz, 16, 32, 32, device=cuda_device, dtype=torch.float32)
+    latents = torch.randn(bsz, 16, 32, 32, device=target_device, dtype=torch.float32)
+    noise = torch.randn(bsz, 16, 32, 32, device=target_device, dtype=torch.float32)
 
     noisy_input, timesteps, sigmas = get_noisy_model_input_and_timesteps(
         args=args,
         noise_scheduler=flow_scheduler,
         latents=latents,
         noise=noise,
-        device=cuda_device,
+        device=target_device,
         dtype=torch.float32,
     )
 
-    assert noisy_input.device.type == "cuda"
-    assert timesteps.device.type == "cuda"
-    assert sigmas.device.type == "cuda"
+    assert noisy_input.device.type == target_device.type
+    assert timesteps.device.type == target_device.type
+    assert sigmas.device.type == target_device.type
     assert noisy_input.shape == latents.shape
     assert timesteps.shape == (bsz,)
     assert sigmas.shape == (bsz, 1, 1, 1)
