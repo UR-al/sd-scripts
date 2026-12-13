@@ -17,8 +17,8 @@ os.environ.setdefault("CUDA_VISIBLE_DEVICES", "-1")
 import pytest
 
 from library.moss import ft_args, ft_budget as B, te_live
-from test_moss_ft_te_live_args import Group, cached_args, live_args, validate
-from test_moss_ft_te_live_batch import SMOKE_LENGTHS
+from tests.test_moss_ft_te_live_args import Group, cached_args, live_args, validate
+from tests.test_moss_ft_te_live_batch import SMOKE_LENGTHS
 
 GIB, MIB = 1 << 30, 1 << 20
 

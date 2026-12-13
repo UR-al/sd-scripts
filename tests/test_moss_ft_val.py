@@ -29,8 +29,8 @@ import pytest
 import torch
 
 import moss_train
-from _moss_ft_common import TINY, build_model, make_pipeline, param_groups, trainable
-from _moss_ft_carousel_common import make_engine
+from tests._moss_ft_common import TINY, build_model, make_pipeline, param_groups, trainable
+from tests._moss_ft_carousel_common import make_engine
 from library import sd3_train_utils
 from library.moss import flow, ft_args, ft_budget, ft_loss, ft_scaler, ft_val, strategy
 from library.moss import ft_carousel_units as cu
@@ -413,7 +413,7 @@ def test_validation_leaves_the_host_pipeline_alone(tmp_path):
     _, validator = make_validator(tmp_path, group)
     try:
         before_training = validate(validator, model, step=0)
-        from _moss_ft_common import loss_of, make_batch
+        from tests._moss_ft_common import loss_of, make_batch
         from library.moss import ft_host
 
         pipe.begin_window(1, ft_host.StepContext.snapshot(optimizer, step_index=0))
@@ -548,7 +548,7 @@ def test_validation_forward_counts_only_above_the_training_peak():
 def test_startup_report_counts_the_held_out_set(tmp_path):
     """The start-up report with the held-out set: a line for its forward (counted only above the training peak), its
     text outputs (and in-memory latents) in the host total, its latents to write in the disk estimate."""
-    from test_moss_ft_args import FakeGroup
+    from tests.test_moss_ft_args import FakeGroup
 
     args = make_args(tmp_path, "--cache_latents", "--cache_latents_to_disk", "--cache_text_encoder_outputs",
                      "--cache_text_encoder_outputs_to_disk", "--moss_stream_fp32", "--gradient_accumulation_steps", "2")

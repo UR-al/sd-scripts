@@ -14,7 +14,7 @@ import pytest
 
 from library.moss import ft_args, ft_budget
 from library.moss import ft_carousel_units as cu
-from test_moss_ft_args import FakeGroup, make_args, plenty_disk, plenty_memory
+from tests.test_moss_ft_args import FakeGroup, make_args, plenty_disk, plenty_memory
 
 GIB = 1 << 30
 C = ft_budget.CAROUSEL

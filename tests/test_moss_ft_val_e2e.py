@@ -34,8 +34,8 @@ import torch
 from PIL import Image
 
 import moss_train
-import test_moss_ft_te_live_e2e as L
-import test_moss_ft_train_e2e as E
+from tests import test_moss_ft_te_live_e2e as L
+from tests import test_moss_ft_train_e2e as E
 from library.moss import ft_args, ft_state, ft_val
 
 CONTRACT_KEYS = ["step", "images_seen", "loss", "loss_by_sigma", "n", "seconds"]

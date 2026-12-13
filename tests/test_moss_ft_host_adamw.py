@@ -10,7 +10,6 @@ Run: CUDA_VISIBLE_DEVICES=-1 venv_t214/Scripts/python.exe -B -m pytest tests/tes
 """
 import math
 import os
-import sys
 import time
 
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "-1")
@@ -18,8 +17,7 @@ os.environ.setdefault("CUDA_VISIBLE_DEVICES", "-1")
 import pytest
 import torch
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import _moss_ft_common as C  # noqa: E402
+from tests import _moss_ft_common as C  # noqa: E402
 
 from library.moss import ft_host  # noqa: E402
 from library.moss.ft_optim import HostAdamW  # noqa: E402

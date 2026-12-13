@@ -15,7 +15,6 @@ Run: CUDA_VISIBLE_DEVICES=-1 venv_t214/Scripts/python.exe -B -m pytest tests/tes
 """
 import logging
 import os
-import sys
 import types
 
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "-1")
@@ -23,8 +22,7 @@ os.environ.setdefault("CUDA_VISIBLE_DEVICES", "-1")
 import pytest
 import torch
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import test_moss_ft_train_e2e as E  # noqa: E402
+from tests import test_moss_ft_train_e2e as E  # noqa: E402
 
 from library.moss import ft_scaler  # noqa: E402
 

@@ -18,8 +18,8 @@ os.environ.setdefault("CUDA_VISIBLE_DEVICES", "-1")
 import pytest
 import torch
 
-import _moss_ft_common as common
-from _moss_ft_carousel_common import (assert_matches_reference, build_model, carousel_loss, clone, make_engine,
+from tests import _moss_ft_common as common
+from tests._moss_ft_carousel_common import (assert_matches_reference, build_model, carousel_loss, clone, make_engine,
                                       train_engine, train_reference)
 from library.moss import ft_carousel, ft_host
 from library.moss.ft_carousel_optim import CarouselCAME
@@ -40,7 +40,7 @@ def test_k_equals_u_is_plain_fused_adamw(ga, clip, sched):
     scheduler = torch.optim.lr_scheduler.LambdaLR(engine.optimizer, lambda s: 1.0 / (1 + s)) if sched else None
     stats = train_engine(engine, windows, scheduler=scheduler)
     ref_named = list(ref.named_parameters())
-    from _moss_ft_carousel_common import make_optimizer, reference_groups
+    from tests._moss_ft_carousel_common import make_optimizer, reference_groups
 
     opt = make_optimizer("adamw", reference_groups(ref_named, 0.05), 2e-3, 0.05)
     ref_sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: 1.0 / (1 + s)) if sched else None

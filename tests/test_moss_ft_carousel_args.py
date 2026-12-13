@@ -12,7 +12,7 @@ os.environ.setdefault("CUDA_VISIBLE_DEVICES", "-1")
 import pytest
 
 from library.moss import ft_args, ft_budget
-from test_moss_ft_args import logs, make_args  # noqa: F401 - the logs fixture
+from tests.test_moss_ft_args import logs, make_args  # noqa: F401 - the logs fixture
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 F = ft_args.carousel_flag

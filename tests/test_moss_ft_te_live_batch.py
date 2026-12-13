@@ -26,7 +26,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from _moss_te_tiny import TINY_TE, random_ids, reference_model, tokenize_strategy, write_tiny_te
+from tests._moss_te_tiny import TINY_TE, random_ids, reference_model, tokenize_strategy, write_tiny_te
 from library.moss import ft_budget, strategy, te_live, te_live_feed, te_live_weights
 
 EDGE_LENGTHS = (1, 63, 64, 65, 130)  # around the 64-token chunks of the gated delta rule

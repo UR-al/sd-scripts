@@ -23,8 +23,8 @@ import torch
 
 import accelerate
 import moss_train
-import test_moss_ft_train_e2e as E
-from _moss_te_tiny import TINY_TE, CharTokenizer, live_encoder, write_tiny_te
+from tests import test_moss_ft_train_e2e as E
+from tests._moss_te_tiny import TINY_TE, CharTokenizer, live_encoder, write_tiny_te
 from library import strategy_base
 from library.moss import ft_model, qwen35, strategy, te_cache, te_live_weights
 from library.moss import train_utils as moss_train_utils

@@ -12,7 +12,7 @@ os.environ.setdefault("CUDA_VISIBLE_DEVICES", "-1")
 import pytest
 import torch
 
-from _moss_ft_carousel_common import build_model, carousel_loss, clone, make_engine
+from tests._moss_ft_carousel_common import build_model, carousel_loss, clone, make_engine
 from library.moss import ft_host
 from library.moss import models as moss_models
 from library.moss.models import MossBlock, MossTextBlock

@@ -22,7 +22,7 @@ import pytest
 from PIL import Image
 
 import moss_train
-from _moss_te_tiny import CharTokenizer, decode
+from tests._moss_te_tiny import CharTokenizer, decode
 from library import strategy_base, train_util
 from library.moss import captions, ft_args, strategy
 from library.moss.qwen35 import format_moss_prompt

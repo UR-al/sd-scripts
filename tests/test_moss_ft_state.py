@@ -13,7 +13,6 @@ import contextlib
 import json
 import os
 import random
-import sys
 
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "-1")
 
@@ -21,8 +20,7 @@ import numpy as np
 import pytest
 import torch
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import _moss_ft_model_common as M  # noqa: E402
+from tests import _moss_ft_model_common as M  # noqa: E402
 
 from library import sd3_train_utils  # noqa: E402
 from library.moss import flow, ft_args, ft_host, ft_loss, ft_model, ft_state, strategy  # noqa: E402

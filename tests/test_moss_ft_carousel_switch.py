@@ -12,8 +12,8 @@ os.environ.setdefault("CUDA_VISIBLE_DEVICES", "-1")
 import pytest
 import torch
 
-import _moss_ft_common as common
-from _moss_ft_carousel_common import (assert_matches_reference, build_model, clone, make_engine, master_of, state_of,
+from tests import _moss_ft_common as common
+from tests._moss_ft_carousel_common import (assert_matches_reference, build_model, clone, make_engine, master_of, state_of,
                                       train_engine, train_reference)
 
 

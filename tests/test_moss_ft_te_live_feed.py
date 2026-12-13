@@ -14,7 +14,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from _moss_te_tiny import live_encoder, reference_model, tokenize_strategy, write_tiny_te
+from tests._moss_te_tiny import live_encoder, reference_model, tokenize_strategy, write_tiny_te
 from library import train_util
 from library.moss import strategy, te_live_feed
 

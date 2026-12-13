@@ -14,7 +14,7 @@ os.environ.setdefault("CUDA_VISIBLE_DEVICES", "-1")
 import pytest
 import torch
 
-from _moss_te_tiny import LENGTHS, TINY_TE, live_encoder, random_ids, reference_model, tokenize_strategy, write_tiny_te
+from tests._moss_te_tiny import LENGTHS, TINY_TE, live_encoder, random_ids, reference_model, tokenize_strategy, write_tiny_te
 from library.moss import strategy, te_live
 
 

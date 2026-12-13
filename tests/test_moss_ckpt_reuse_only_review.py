@@ -26,11 +26,12 @@ import pytest
 import torch
 from torch import nn
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # the name pytest imports the sibling test modules under
-import test_moss_ckpt_reuse as base  # noqa: E402
-import test_moss_ckpt_reuse_only as only  # noqa: E402
-from test_moss_ckpt_reuse import _env, warned  # noqa: E402,F401 - fixtures (autouse _env included)
-from test_moss_ckpt_reuse_only import _budget  # noqa: E402,F401 - autouse: every test starts without a budget
+if not __package__:
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from tests import test_moss_ckpt_reuse as base  # noqa: E402
+from tests import test_moss_ckpt_reuse_only as only  # noqa: E402
+from tests.test_moss_ckpt_reuse import _env, warned  # noqa: E402,F401 - fixtures (autouse _env included)
+from tests.test_moss_ckpt_reuse_only import _budget  # noqa: E402,F401 - autouse: every test starts without a budget
 
 from library import cuda_memory  # noqa: E402
 from library.moss import models as moss_models  # noqa: E402
@@ -296,7 +297,7 @@ def test_gpu_harness_runs_the_trainers_reuse_only_and_budget_configurations(monk
     """tests/manual_test_moss_ckpt_reuse_gpu.py measures the modes the trainer has: reuse-only and the budget go through
     moss_models.set_ckpt_reuse (no patched node lookup), and the 'chains' mode is the default CUDA run without block
     compile. (Its CPU self-test - `--device cpu` - runs every configuration end to end; too slow for this file.)"""
-    import manual_test_moss_ckpt_reuse_gpu as harness
+    from tests import manual_test_moss_ckpt_reuse_gpu as harness
 
     only.set_flags(monkeypatch, False, False)  # monkeypatch restores the switches the harness sets below
     lookup = only.anima_models._ckpt_cached_lokrs

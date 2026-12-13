@@ -8,7 +8,7 @@ from typing import Callable, Dict, List, Optional, Sequence
 
 import torch
 
-from _moss_ft_common import TINY, make_batch
+from tests._moss_ft_common import TINY, make_batch
 from library.moss import ft_carousel, ft_host
 from library.moss import ft_carousel_units as cu
 from library.moss.models import MossTransformer

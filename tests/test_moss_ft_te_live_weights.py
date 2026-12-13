@@ -14,7 +14,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from _moss_te_tiny import PREFIX, TINY_TE, open_weights, random_ids, reference_model, write_tiny_te
+from tests._moss_te_tiny import PREFIX, TINY_TE, open_weights, random_ids, reference_model, write_tiny_te
 from library.moss import ft_budget, te_live_weights
 from library.moss.qwen35 import MossQwen35Config
 

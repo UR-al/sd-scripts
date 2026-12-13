@@ -14,8 +14,8 @@ import pytest
 import torch
 from safetensors import safe_open
 
-import _moss_ft_common as common
-from _moss_ft_carousel_common import build_model, make_engine, master_of, state_of, train_engine
+from tests import _moss_ft_common as common
+from tests._moss_ft_carousel_common import build_model, make_engine, master_of, state_of, train_engine
 from library.moss import ft_args, ft_carousel, ft_model, ft_state
 
 WINDOWS = common.seeds([2] * 9)

@@ -21,8 +21,7 @@ os.environ.setdefault("CUDA_VISIBLE_DEVICES", "-1")
 import pytest
 import torch
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import _moss_ft_model_common as M  # noqa: E402
+from tests import _moss_ft_model_common as M  # noqa: E402
 
 import moss_train  # noqa: E402
 from library.moss import ft_args, ft_model, ft_state  # noqa: E402

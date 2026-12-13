@@ -36,9 +36,8 @@ import pytest
 import torch
 import torch._dynamo
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # the name pytest imports the sibling test module under
-import test_moss_ckpt_reuse as base  # noqa: E402
-from test_moss_ckpt_reuse import _env  # noqa: E402,F401 - the autouse fixture
+from tests import test_moss_ckpt_reuse as base  # noqa: E402
+from tests.test_moss_ckpt_reuse import _env  # noqa: E402,F401 - the autouse fixture
 
 from library import anima_block_compile, anima_models, train_util  # noqa: E402
 from library.moss import block_compile as mbc  # noqa: E402

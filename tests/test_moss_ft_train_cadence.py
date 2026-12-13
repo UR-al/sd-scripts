@@ -5,8 +5,8 @@ import pytest
 import torch
 
 import moss_train
-import test_moss_ft_fp16_pipeline as F
-from _moss_ft_carousel_common import build_model, make_engine, carousel_loss
+from tests import test_moss_ft_fp16_pipeline as F
+from tests._moss_ft_carousel_common import build_model, make_engine, carousel_loss
 from library.moss import ft_args, ft_scaler
 
 

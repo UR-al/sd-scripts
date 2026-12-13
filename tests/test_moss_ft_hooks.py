@@ -10,15 +10,13 @@ hook-free copy of the model, bit for bit, and every hook must have fired once.
 Run: CUDA_VISIBLE_DEVICES=-1 venv_t214/Scripts/python.exe -B -m pytest tests/test_moss_ft_hooks.py -q -p no:cacheprovider
 """
 import os
-import sys
 
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "-1")
 
 import pytest
 import torch
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import _moss_ft_common as C  # noqa: E402
+from tests import _moss_ft_common as C  # noqa: E402
 
 from library import anima_models  # noqa: E402
 from library.moss import ft_host  # noqa: E402

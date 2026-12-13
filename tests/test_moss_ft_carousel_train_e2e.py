@@ -21,7 +21,7 @@ import pytest
 import torch
 
 from library.moss import ft_args, ft_carousel, ft_state
-from test_moss_ft_train_e2e import STEPS_PER_EPOCH, by_step, read, run, write_files
+from tests.test_moss_ft_train_e2e import STEPS_PER_EPOCH, by_step, read, run, write_files
 
 C = ft_args.CAROUSEL
 

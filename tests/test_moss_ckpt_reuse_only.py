@@ -44,9 +44,10 @@ import torch
 import torch._dynamo
 from torch import nn
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # the name pytest imports the sibling test module under
-import test_moss_ckpt_reuse as base  # noqa: E402
-from test_moss_ckpt_reuse import _env, came_cls, warned  # noqa: E402,F401 - fixtures (autouse _env included)
+if not __package__:
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from tests import test_moss_ckpt_reuse as base  # noqa: E402
+from tests.test_moss_ckpt_reuse import _env, came_cls, warned  # noqa: E402,F401 - fixtures (autouse _env included)
 
 from library import anima_models, attention, lycoris_fast, train_util  # noqa: E402
 from library import lycoris_algo_fixes as laf  # noqa: E402
@@ -59,6 +60,15 @@ TINY, EXCLUDED, PER_BLOCK = base.TINY, base.EXCLUDED, base.PER_BLOCK
 LAYERS = TINY["num_layers"]
 PER_TOKEN = TINY["dim"] * 2 + TINY["num_heads"] * 4  # bytes of one token's stored out (bf16) + softmax_lse (fp32): 400
 GIB = 2**30
+
+
+def test_reuse_fixtures_and_call_counters_share_one_module():
+    from tests import test_moss_ckpt_reuse as canonical
+
+    assert base is canonical
+    assert sys.modules.get("test_moss_ckpt_reuse", canonical) is canonical
+    assert _env is canonical._env
+    assert warned is canonical.warned
 
 
 @pytest.fixture(autouse=True)

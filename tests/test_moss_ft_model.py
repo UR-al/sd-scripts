@@ -6,7 +6,6 @@ copy (heal-layout q/k/v split, prefixes stripped, strict keys), the fp32 stream,
 Run: CUDA_VISIBLE_DEVICES=-1 venv_t214/Scripts/python.exe -B -m pytest tests/test_moss_ft_model.py -q -p no:cacheprovider
 """
 import os
-import sys
 
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "-1")
 
@@ -14,8 +13,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import _moss_ft_model_common as M  # noqa: E402
+from tests import _moss_ft_model_common as M  # noqa: E402
 
 from library.moss import ft_host, ft_model  # noqa: E402
 from library.moss.models import MossTransformer  # noqa: E402

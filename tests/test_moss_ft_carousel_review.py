@@ -13,12 +13,12 @@ os.environ.setdefault("CUDA_VISIBLE_DEVICES", "-1")
 import pytest
 import torch
 
-import _moss_ft_common as common
-from _moss_ft_carousel_common import build_model, carousel_loss, make_engine, train_engine
+from tests import _moss_ft_common as common
+from tests._moss_ft_carousel_common import build_model, carousel_loss, make_engine, train_engine
 from library.moss import ft_args, ft_budget, ft_carousel, ft_host
 from library.moss import ft_carousel_units as cu
-from test_moss_ft_args import FakeGroup, make_args, plenty_disk, plenty_memory
-from test_moss_ft_carousel_state import load, save, scheduler_of
+from tests.test_moss_ft_args import FakeGroup, make_args, plenty_disk, plenty_memory
+from tests.test_moss_ft_carousel_state import load, save, scheduler_of
 
 GIB = 1 << 30
 C = ft_budget.CAROUSEL

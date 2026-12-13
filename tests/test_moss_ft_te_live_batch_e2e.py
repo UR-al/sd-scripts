@@ -16,8 +16,8 @@ os.environ.setdefault("CUDA_VISIBLE_DEVICES", "-1")
 import pytest
 import torch
 
-import test_moss_ft_te_live_e2e as L
-import test_moss_ft_train_e2e as E
+from tests import test_moss_ft_te_live_e2e as L
+from tests import test_moss_ft_train_e2e as E
 from library.moss import te_live_feed
 
 LOSS_REL_TOL = 1e-3  # losses / grad norms vs the cached run (observed 4.8e-5 at N = 2 and 4)
