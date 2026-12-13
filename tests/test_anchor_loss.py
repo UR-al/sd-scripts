@@ -2,7 +2,7 @@
 
 Covers the invariants of plans/multiscale-mse-x0-pred-loss.md §6 plus the x0
 extraction hop, the optional SNR gate, config validation, and the trainer
-integration surface. All tensor tests run on CUDA.
+integration surface. Tensor tests use CUDA when available and CPU otherwise.
 """
 
 import math
@@ -12,10 +12,7 @@ import pytest
 import torch
 
 from library import anchor_loss
-
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA tests require a GPU")
-
-DEVICE = torch.device("cuda")
+from tests._math_device import DEVICE
 
 
 @pytest.fixture(autouse=True)
@@ -111,7 +108,8 @@ def test_frequency_evenness_on_white_noise():
     h = w = 128
     levels = 4
     eff = anchor_loss._effective_levels(h, w, levels)
-    white = torch.randn(1, 1, h, w, dtype=torch.float32, device=DEVICE)
+    white = torch.randn(1, 1, h, w, dtype=torch.float32, device=DEVICE,
+                        generator=torch.Generator(device=DEVICE).manual_seed(42))
     pyramid = anchor_loss._laplacian_pyramid(white, eff)
     energies = anchor_loss._band_energies(h, w, eff, DEVICE, torch.float32)
     whitened = [band.square().mean().item() / e.item() for band, e in zip(pyramid, energies)]
@@ -134,13 +132,14 @@ def test_rng_neutrality():
     pred = clean + torch.randn_like(clean).to(clean.dtype)
 
     cpu_state = torch.get_rng_state()
-    cuda_state = torch.cuda.get_rng_state()
+    cuda_state = torch.cuda.get_rng_state() if DEVICE.type == "cuda" else None
 
     loss = anchor_loss.anchor_per_sample_loss(pred, clean, levels=4)
     assert torch.isfinite(loss).all()
 
     assert torch.equal(cpu_state, torch.get_rng_state())
-    assert torch.equal(cuda_state, torch.cuda.get_rng_state())
+    if cuda_state is not None:
+        assert torch.equal(cuda_state, torch.cuda.get_rng_state())
 
 
 def test_gradient_flows_only_into_prediction():
@@ -154,6 +153,26 @@ def test_gradient_flows_only_into_prediction():
     assert torch.isfinite(pred.grad).all()
     assert pred.grad.abs().sum().item() > 0.0
     assert not clean.requires_grad
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("autocast", [True, False])
+def test_cpu_low_precision_backward_and_calibration(dtype, autocast):
+    # Some x86 oneDNN builds accept a low-precision depthwise convolution in
+    # the forward, then reject its backward. The trainer may wrap it in AMP.
+    gen = torch.Generator().manual_seed(23)
+    clean = torch.randn(2, 3, 15, 13, generator=gen).to(dtype)
+    pred = (clean + torch.randn(clean.shape, generator=gen).to(dtype)).requires_grad_(True)
+    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=autocast):
+        loss = anchor_loss.anchor_per_sample_loss(pred, clean, 3)
+    grad, = torch.autograd.grad(loss.sum(), pred)
+    assert grad.dtype == dtype and torch.isfinite(grad).all() and grad.abs().sum() > 0
+    assert loss.dtype == torch.float32
+    ref = pred.detach().float().requires_grad_(True)
+    ref_loss = anchor_loss.anchor_per_sample_loss(ref, clean.float(), 3)
+    ref_grad, = torch.autograd.grad(ref_loss.sum(), ref)
+    torch.testing.assert_close(loss, ref_loss, rtol=0.02, atol=1e-5)
+    assert (grad.float() - ref_grad).norm() < ref_grad.norm() * .02
 
 
 def test_small_grids_are_graceful():

@@ -93,6 +93,17 @@ def _gaussian_blur(x: torch.Tensor, sigma: float) -> torch.Tensor:
     """
     if sigma <= 0.0:
         return x
+    if x.is_cpu and (x.dtype in (torch.bfloat16, torch.float16) or torch.is_autocast_enabled("cpu")):
+        # oneDNN can accept the low-precision depthwise forward but reject
+        # the backward on the same CPU. Keep calibration and prediction on
+        # the same path and round back once per octave, even under CPU AMP.
+        with torch.autocast("cpu", enabled=False):
+            source = x.float() if x.dtype in (torch.bfloat16, torch.float16) else x
+            return _separable_blur(source, sigma).to(x.dtype)
+    return _separable_blur(x, sigma)
+
+
+def _separable_blur(x: torch.Tensor, sigma: float) -> torch.Tensor:
     kernel = _gaussian_kernel(sigma, x.device, x.dtype)
     r = kernel.shape[0] // 2
     vertical = kernel.view(1, 1, -1, 1)
