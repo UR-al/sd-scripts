@@ -1,5 +1,7 @@
 """Image input shared by the trainer and Windows caption workers."""
 import logging
+import os
+from pathlib import Path
 
 import numpy as np
 from PIL import Image
@@ -37,16 +39,15 @@ except Exception:
 
 
 def glob_images_pathlib(dir_path, recursive):
-    image_paths = []
-    if recursive:
-        for ext in IMAGE_EXTENSIONS:
-            image_paths += list(dir_path.rglob("*" + ext))
-    else:
-        for ext in IMAGE_EXTENSIONS:
-            image_paths += list(dir_path.glob("*" + ext))
-    image_paths = list(set(image_paths))  # 重複を排除
-    image_paths.sort()
-    return image_paths
+    """Scan each folder once, retaining pathlib's platform-specific case matching."""
+    extensions = tuple(os.path.normcase(ext) for ext in IMAGE_EXTENSIONS)
+    image_paths = set()
+    for directory, _, filenames in os.walk(dir_path):
+        folder = Path(directory)
+        image_paths.update(folder / name for name in filenames if os.path.normcase(name).endswith(extensions))
+        if not recursive:
+            break
+    return sorted(image_paths)
 
 
 _FLATTENED_ALPHA_LOGGED = set()

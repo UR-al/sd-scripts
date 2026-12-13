@@ -1,10 +1,26 @@
 """The caption worker must finish reading pixels before the image handle closes."""
+import os
+
 import numpy as np
 from PIL import Image, ImageCms
 import pytest
 import torch
 
-from library.train_util import ImageLoadingDataset
+from library.train_util import ImageLoadingDataset, glob_images_pathlib
+
+
+def test_caption_discovery_skips_directories_and_preserves_path_order(tmp_path):
+    folder = tmp_path / "[subfolder].png"
+    folder.mkdir()
+    images = [tmp_path / "z.JPG", tmp_path / ".hidden.png", tmp_path / "a.webp", tmp_path / "그림.bmp"]
+    child = folder / "child.jpeg"
+    mixed = tmp_path / "mixed.JpG"
+    for path in [*images, child, mixed, tmp_path / "z.txt", tmp_path / "other.jpeg.bak"]:
+        path.touch()
+    if os.name == "nt":
+        images.append(mixed)
+    assert glob_images_pathlib(tmp_path, recursive=False) == sorted(images)
+    assert glob_images_pathlib(tmp_path, recursive=True) == sorted([*images, child])
 
 
 @pytest.mark.parametrize("workers", [0, 1])
