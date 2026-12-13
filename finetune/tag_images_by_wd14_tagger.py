@@ -13,6 +13,7 @@ from huggingface_hub import hf_hub_download
 from PIL import Image
 from tqdm import tqdm
 
+from library.caption_outputs import caption_path, verify_caption_outputs
 from library.image_loading import glob_images_pathlib
 from library.image_utils import to_srgb
 from library.utils import setup_logging, resize_image
@@ -105,6 +106,11 @@ def collate_fn_no_op(batch):
 
 
 def main(args):
+    image_paths = glob_images_pathlib(Path(args.train_data_dir), args.recursive)
+    verify_caption_outputs(image_paths, args.caption_extension, args.output_path)
+    logger.info(f"found {len(image_paths)} images.")
+    image_paths = [str(ip) for ip in image_paths]
+
     replacements = {}
     if args.tag_replacement is not None:
         for pair in re.split(r"(?<!\\);", args.tag_replacement):
@@ -303,12 +309,6 @@ def main(args):
             tag_id_to_tag_mapping[int(tag_id)] = tag
             tag_id_to_category_mapping[int(tag_id)] = category
 
-    # 画像を読み込む
-    train_data_dir_path = Path(args.train_data_dir)
-    image_paths = glob_images_pathlib(train_data_dir_path, args.recursive)
-    logger.info(f"found {len(image_paths)} images.")
-    image_paths = [str(ip) for ip in image_paths]
-
     tag_freq = {}
 
     caption_separator = args.caption_separator
@@ -483,7 +483,7 @@ def main(args):
             if len(other_tag_text) > 0:
                 other_tag_text = other_tag_text[len(caption_separator) :]
 
-            caption_file = os.path.splitext(image_path)[0] + args.caption_extension
+            caption_file = caption_path(image_path, args.caption_extension)
 
             tag_text = caption_separator.join(combined_tags)
 

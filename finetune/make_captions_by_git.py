@@ -1,6 +1,5 @@
 import argparse
 import logging
-import os
 import re
 
 from pathlib import Path
@@ -10,6 +9,7 @@ from tqdm import tqdm
 import torch
 
 from library import image_loading
+from library.caption_outputs import caption_path, verify_caption_outputs
 from library.image_utils import to_srgb
 
 logger = logging.getLogger(__name__)
@@ -70,6 +70,9 @@ def main(args):
     GenerationMixin._prepare_input_ids_for_generation = _prepare_input_ids_for_generation_patch
     """
 
+    image_paths = image_loading.glob_images_pathlib(Path(args.train_data_dir), args.recursive)
+    verify_caption_outputs(image_paths, args.caption_extension)
+
     # Only the parent process uses the caption model. Spawn workers re-import this file.
     from library.device_utils import init_ipex
     from library.utils import setup_logging
@@ -79,8 +82,6 @@ def main(args):
     setup_logging()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     logger.info(f"load images from {args.train_data_dir}")
-    train_data_dir_path = Path(args.train_data_dir)
-    image_paths = image_loading.glob_images_pathlib(train_data_dir_path, args.recursive)
     logger.info(f"found {len(image_paths)} images.")
 
     # できればcacheに依存せず明示的にダウンロードしたい
@@ -102,7 +103,7 @@ def main(args):
             captions = remove_words(captions, args.debug)
 
         for (image_path, _), caption in zip(path_imgs, captions):
-            with open(os.path.splitext(image_path)[0] + args.caption_extension, "wt", encoding="utf-8") as f:
+            with caption_path(image_path, args.caption_extension).open("w", encoding="utf-8") as f:
                 f.write(caption + "\n")
                 if args.debug:
                     logger.info(f"{image_path} {caption}")

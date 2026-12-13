@@ -92,3 +92,21 @@ def test_invalid_wd_replacement_does_not_write(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="tag_replacement"):
         invoke("--tag_replacement", "red,orange,blue")
     assert not calls and not list(paths.glob("*.txt"))
+
+
+def test_wd_can_append_to_existing_sidecars_and_export_shared_stems_to_json(tmp_path, monkeypatch):
+    paths, _, invoke = setup_tagger(tmp_path, monkeypatch)
+    Image.new("RGB", (20, 10), "red").save(paths / "a.png")
+    existing = paths / "a.en.txt"
+    existing.write_text("kept, red\n", encoding="utf-8")
+    invoke("--append_tags", "--caption_extension", ".en.txt")
+    assert existing.read_text(encoding="utf-8") == "kept, red, untouched, blue\n"
+
+    # Aggregate output is keyed by the full image path and can represent both images.
+    Image.new("RGB", (10, 20), "green").save(paths / "a.jpg")
+    output = tmp_path / "result.json"
+    output.write_text("{}", encoding="utf-8")
+    invoke("--output_path", str(output))
+    saved = json.loads(output.read_text(encoding="utf-8"))
+    assert {Path(k).suffix: v["image_size"] for k, v in saved.items()} == {".png": [20, 10], ".jpg": [10, 20]}
+    assert existing.read_text(encoding="utf-8") == "kept, red, untouched, blue\n"

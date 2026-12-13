@@ -1,5 +1,4 @@
 import argparse
-import os
 import random
 
 from pathlib import Path
@@ -11,6 +10,7 @@ import torch
 
 from torchvision import transforms
 from torchvision.transforms.functional import InterpolationMode
+from library.caption_outputs import caption_path, verify_caption_outputs
 from library.image_loading import glob_images_pathlib
 from library.image_utils import to_srgb
 from library.utils import setup_logging
@@ -62,6 +62,11 @@ def collate_fn_remove_corrupted(batch):
 
 
 def main(args):
+    logger.info(f"load images from {args.train_data_dir}")
+    image_paths = glob_images_pathlib(Path(args.train_data_dir), args.recursive)
+    verify_caption_outputs(image_paths, args.caption_extension)
+    logger.info(f"found {len(image_paths)} images.")
+
     from library.device_utils import init_ipex, get_preferred_device
     if __package__:
         from .blip.blip import blip_decoder, is_url
@@ -75,11 +80,6 @@ def main(args):
     torch.manual_seed(seed)
     np.random.seed(seed)
     random.seed(seed)
-
-    logger.info(f"load images from {args.train_data_dir}")
-    train_data_dir_path = Path(args.train_data_dir)
-    image_paths = glob_images_pathlib(train_data_dir_path, args.recursive)
-    logger.info(f"found {len(image_paths)} images.")
 
     # Keep data and local checkpoint paths relative to the caller. Older invocations
     # also looked for a relative checkpoint beside this script.
@@ -109,7 +109,7 @@ def main(args):
                 )
 
         for (image_path, _), caption in zip(path_imgs, captions):
-            with open(os.path.splitext(image_path)[0] + args.caption_extension, "wt", encoding="utf-8") as f:
+            with caption_path(image_path, args.caption_extension).open("w", encoding="utf-8") as f:
                 f.write(caption + "\n")
                 if args.debug:
                     logger.info(f'{image_path} {caption}')
