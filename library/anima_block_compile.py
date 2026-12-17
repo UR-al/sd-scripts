@@ -84,6 +84,10 @@
 # grad graph the un-checkpointed tiers keep using. With --anima_ckpt_reuse_attn the first-pass graph returns the
 # self-attention output and softmax_lse (a list argument it appends to) and the recompute graph takes them as inputs,
 # their token axis marked like x's (_mark_dynamic).
+# --anima_ckpt_skip_budget_by_tokens (2026-12-18) gives the un-checkpointed Blocks of a token tier an entry of their own
+# (shared_skip_entry: another def, so another code object and dynamo cache) whose whole forward is traced under
+# torch.autograd.graph.region_activation_memory_budget: the AOT partitioner then saves fewer of their activations and
+# recomputes the cheap ones in backward, which is what lets more Blocks of that tier skip checkpointing in the same VRAM.
 #
 # The design follows sorryhyun/anima_lora (library/anima/models.py compile_blocks / _make_dynamic_seq_forward,
 # library/datasets/buckets.py cluster_token_bands / band_for_seq, library/runtime/harness.py isolate_compile_cache),
@@ -313,6 +317,9 @@ class CompiledBlocks:
         self.bands: List[Tuple[int, int]] = []
         self.compiled_calls = 0
         self.eager_calls = 0
+        self.skip_budget = 1.0  # set_skip_budget: this micro-step's budget for the un-checkpointed Blocks (1.0 = off)
+        self.budget_calls = 0  # the compiled calls that took the budgeted entry
+        self.unbudgeted_calls = 0  # ... of which dynamo ran as plain Python (shared_skip_entry): no budget applied
 
     def restore(self) -> None:
         for block, name, fn in self.originals:
@@ -372,9 +379,12 @@ def block_compile_kwargs(backend: str, mode: Optional[str], recompile_limit: int
 
 
 def compile_signature(bands: Sequence[Tuple[int, int]], backend: str, mode: Optional[str], dynamic: str,
-                      stream_fp32: bool = False) -> str:
+                      stream_fp32: bool = False, skip_budgets: Sequence[float] = ()) -> str:
     signature = f"torch={torch.__version__};backend={backend};mode={mode or None};dynamic={dynamic};bands={list(bands)}"
-    return f"{signature};stream=fp32" if stream_fp32 else signature
+    if stream_fp32:
+        signature += ";stream=fp32"
+    budgets = active_skip_budgets(skip_budgets)
+    return f"{signature};skip_budget={budgets}" if budgets else signature
 
 
 def isolate_inductor_cache(signature: str) -> str:
@@ -416,6 +426,26 @@ def apply_activation_memory_budget(budget: float, gradient_checkpointing: bool) 
     return True
 
 
+def active_skip_budgets(budgets: Iterable[float]) -> List[float]:
+    """The distinct budgets below 1.0 (1.0 = the default partition: no budgeted entry), ascending."""
+    return sorted({float(b) for b in budgets if float(b) < 1.0})
+
+
+def region_budget_available() -> bool:
+    """torch.autograd.graph.region_activation_memory_budget (a torch 2.14 prototype): the per-graph budget the
+    un-checkpointed Blocks' entry is traced under."""
+    return hasattr(torch.autograd.graph, "region_activation_memory_budget")
+
+
+def set_skip_budget(anima: torch.nn.Module, budget: float) -> None:
+    """This micro-step's activation memory budget for the un-checkpointed Blocks (--anima_ckpt_skip_budget_by_tokens; the
+    trainer calls it before every training forward, whether or not the tier's skip count changed). 1.0 = off. Nothing
+    without block compile."""
+    state = getattr(anima, "_block_compile_state", None)
+    if state is not None:
+        state.skip_budget = float(budget)
+
+
 def compile_blocks(
     anima: torch.nn.Module,
     *,
@@ -428,6 +458,7 @@ def compile_blocks(
     skip_call: Optional[Callable[[], bool]] = None,
     isolate_cache: bool = True,
     stream_fp32: bool = False,
+    skip_budgets: Sequence[float] = (),
 ) -> CompiledBlocks:
     """torch.compile every Block's `_forward` of `anima`; the model flattens its token grid to the fake-5D layout around
     the Block loop from now on (anima._block_compile). `_forward_hoisted` (the ADALN_HOIST entry of a checkpointed Block)
@@ -437,15 +468,24 @@ def compile_blocks(
     plan_bands() output ([]: static). `soft_marks`: None = default_soft_marks() (soft under attn_mode "torch" / SDPA
     and under any attn_mode from torch 2.14, strict otherwise).
     `skip_call()`: when it returns True the call runs the eager `_forward` (a mixed-timestep TSM chunk).
-    `stream_fp32`: --anima_stream_fp32, a compile cache of its own."""
+    `stream_fp32`: --anima_stream_fp32, a compile cache of its own.
+    `skip_budgets`: the budgets set_skip_budget will be given (--anima_ckpt_skip_budget_by_tokens): any below 1.0 needs
+    region_budget_available() and takes a compile cache of its own."""
     if dynamic not in DYNAMIC_MODES:
         raise ValueError(f"dynamic must be one of {DYNAMIC_MODES}, got {dynamic!r}")
     bands = [tuple(int(v) for v in b) for b in bands] if dynamic != "static" else []
+    skip_budgets = active_skip_budgets(skip_budgets)
+    if skip_budgets and not region_budget_available():
+        raise ValueError("a skip-block activation budget needs torch.autograd.graph.region_activation_memory_budget"
+                         f" (torch >= 2.14), this is torch {torch.__version__}")
+    if skip_budgets and backend == "eager":
+        raise ValueError("a skip-block activation budget needs a backend that splits the graph into forward and backward"
+                         " (inductor, aot_eager): the eager backend has no partitioner, the budget would do nothing")
     if soft_marks is None:
         soft_marks = default_soft_marks(getattr(anima, "attn_mode", "torch"))
     limit = raise_recompile_limit(recompile_limit)
     if isolate_cache and backend == "inductor":
-        cache_dir = isolate_inductor_cache(compile_signature(bands, backend, mode, dynamic, stream_fp32))
+        cache_dir = isolate_inductor_cache(compile_signature(bands, backend, mode, dynamic, stream_fp32, skip_budgets))
         logger.info(f"block compile: inductor cache dir {cache_dir}")
     kwargs = block_compile_kwargs(backend, mode, limit)
     state = CompiledBlocks()
@@ -470,6 +510,44 @@ def compile_blocks(
             compiled = entries[fn] = torch.compile(entry, **kwargs)
         return compiled
 
+    skip_entries: Dict[Any, Callable] = {}
+
+    def shared_skip_entry(fn: Callable, budget: float) -> Callable:
+        """shared_entry for an un-checkpointed Block under an activation memory budget: the same forward, traced whole
+        under torch.autograd.graph.region_activation_memory_budget (the partitioner takes one budget per graph and
+        refuses a forward op outside the region, so the region is the outermost context). A def of its own on purpose:
+        dynamo keys its cache on the code object and has no guard on the budget, so a second torch.compile of `entry`
+        would be served the graphs partitioned at 1.0. The entries of two budgets share this code object and are told
+        apart by the guards on their closure cells.
+        The region call raises outside a compiled region, and dynamo runs this frame as plain Python past its recompile
+        limit and after a graph break inside the region (it cannot resume there; --split_attn has one per attention
+        call): the is_compiling() test (True while dynamo traces) keeps those calls running, without a budget, as
+        `entry` runs eager there. They are counted and warned about once."""
+        compiled = skip_entries.get((fn, budget))
+        if compiled is None:
+            region = torch.autograd.graph.region_activation_memory_budget
+
+            def unbudgeted():
+                if not state.unbudgeted_calls:
+                    logger.warning(
+                        f"block compile: dynamo ran a Block of the activation memory budget {budget:g} as plain Python"
+                        " (past --anima_block_compile_recompile_limit, or a graph break in the Block): from here such"
+                        " calls keep every activation, the budget is NOT applied to them and the VRAM of that tier can"
+                        " grow / 이 블록 호출에는 activation 예산이 적용되지 않습니다(재컴파일 한도 초과 또는 그래프 끊김)")
+                state.unbudgeted_calls += 1
+
+            def entry_skip(autocast_enabled: bool, autocast_dtype: torch.dtype, block_: torch.nn.Module, x, *args, **kw):
+                if torch.compiler.is_compiling():
+                    with region(budget):
+                        with torch.autocast(device_type=x.device.type, dtype=autocast_dtype, enabled=autocast_enabled):
+                            return fn(block_, x, *args, **kw)
+                unbudgeted()
+                with torch.autocast(device_type=x.device.type, dtype=autocast_dtype, enabled=autocast_enabled):
+                    return fn(block_, x, *args, **kw)
+
+            compiled = skip_entries[(fn, budget)] = torch.compile(entry_skip, **kwargs)
+        return compiled
+
     def make(block: torch.nn.Module, name: str):
         orig = getattr(block, name)  # the bound class method (the eager calls)
         fn = getattr(orig, "__func__", None) if getattr(orig, "__self__", None) is block else None
@@ -477,6 +555,14 @@ def compile_blocks(
             compiled = shared_entry(fn)
 
             def call(enabled, dtype, x, *args, **kw):
+                # an un-checkpointed training forward under this micro-step's budget. The Block's own flag is the test,
+                # grad mode alone is not: the plain / cpu-offload checkpoint runs a checkpointed Block's first pass and
+                # its recompute in grad mode too (only the unsloth / no-grad-node first pass is no-grad), and a budget
+                # there is the pytorch #166926 case. An instance-level _forward (the else branch) has no budgeted entry
+                budget = state.skip_budget
+                if budget < 1.0 and torch.is_grad_enabled() and not getattr(block, "gradient_checkpointing", False):
+                    state.budget_calls += 1
+                    return shared_skip_entry(fn, budget)(enabled, dtype, block, x, *args, **kw)
                 return compiled(enabled, dtype, block, x, *args, **kw)
 
         else:  # not a bound method of the Block (an instance-level replacement): its own entry, closing over it

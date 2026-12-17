@@ -124,6 +124,40 @@ def ckpt_skip_switching(args) -> bool:
     return bool(getattr(args, "anima_ckpt_skip_blocks_by_tokens", None) or any(checkpoint_token_limits(args)))
 
 
+CKPT_SKIP_BUDGET_FLASH_FLOOR = 0.6  # below it the partitioner was seen to recompute the flash forward (see the help text)
+
+
+@lru_cache(maxsize=32)
+def parse_ckpt_skip_budget_table(spec) -> tuple[tuple[int, float], ...]:
+    """--anima_ckpt_skip_budget_by_tokens: ((inclusive token ceiling, budget), ...), ceilings ascending, budgets in (0, 1]."""
+    if spec is None or spec == "":
+        return ()
+    rows, previous = [], 0
+    try:
+        for entry in spec.split(","):
+            limit, value = (part.strip() for part in entry.split(":"))
+            if not limit.isdecimal():
+                raise ValueError
+            tokens, budget = int(limit), float(value)
+            if tokens <= previous or not 0.0 < budget <= 1.0:
+                raise ValueError
+            rows.append((tokens, budget))
+            previous = tokens
+    except (ValueError, AttributeError):
+        raise ValueError("--anima_ckpt_skip_budget_by_tokens requires positive ascending token limits and budgets in"
+                         " (0, 1]: e.g. 1024:1.0,9216:0.7") from None
+    return tuple(rows)
+
+
+def checkpoint_skip_budget_for_tokens(args, tokens: int) -> float:
+    """The un-checkpointed Blocks' activation memory budget of a micro-step: the first inclusive token ceiling wins, above
+    the table 1.0 (the default partition)."""
+    for limit, budget in parse_ckpt_skip_budget_table(getattr(args, "anima_ckpt_skip_budget_by_tokens", None)):
+        if tokens <= limit:
+            return budget
+    return 1.0
+
+
 def validate_checkpoint_skip_args(args) -> None:
     """Validate before loading weights; model-dependent bounds are checked in prepare."""
     n = int(getattr(args, "gradient_checkpointing_skip_blocks", 0) or 0)
@@ -148,6 +182,66 @@ def validate_checkpoint_skip_args(args) -> None:
             args.anima_no_checkpoint_max_tokens = args.anima_half_checkpoint_max_tokens = 0
         elif int(getattr(args, "blocks_to_swap", 0) or 0) > 0:
             raise ValueError("checkpoint skipping cannot be combined with --blocks_to_swap")
+    budgets = parse_ckpt_skip_budget_table(getattr(args, "anima_ckpt_skip_budget_by_tokens", None))
+    if budgets:
+        if not args.gradient_checkpointing:
+            logger.warning("Anima: --anima_ckpt_skip_budget_by_tokens ignored because --gradient_checkpointing is not"
+                           " enabled (without checkpointing --anima_activation_memory_budget is the knob)")
+            args.anima_ckpt_skip_budget_by_tokens = None
+            return
+        if not getattr(args, "anima_block_compile", False):
+            raise ValueError("--anima_ckpt_skip_budget_by_tokens needs --anima_block_compile: the budget is applied where"
+                             " the compiled Block graphs are split into forward and backward")
+        if not anima_block_compile.region_budget_available():
+            raise ValueError("--anima_ckpt_skip_budget_by_tokens needs torch.autograd.graph.region_activation_memory_budget"
+                             f" (torch >= 2.14), this is torch {torch.__version__}")
+        if not (n or ckpt_skip_switching(args)):
+            raise ValueError("--anima_ckpt_skip_budget_by_tokens only acts on Blocks that skip checkpointing: set"
+                             " --anima_ckpt_skip_blocks_by_tokens (or N1/N2, --gradient_checkpointing_skip_blocks) too")
+        low = min(budget for _, budget in budgets)
+        if low < 1.0:
+            # the budgeted entry must be one whole compiled graph with a forward / backward split
+            if getattr(args, "anima_block_compile_backend", "inductor") == "eager":
+                raise ValueError("--anima_ckpt_skip_budget_by_tokens needs --anima_block_compile_backend inductor or"
+                                 " aot_eager: the eager backend does not split the graph, the budget would do nothing")
+            if getattr(args, "split_attn", False):
+                raise ValueError("--anima_ckpt_skip_budget_by_tokens cannot be combined with --split_attn: its per-row"
+                                 " attention breaks the Block's graph and the budget needs the whole Block in one graph")
+            for (floor, ceiling), budget in zip(_budget_bands(budgets), (budget for _, budget in budgets)):
+                if budget < 1.0 and not _skips_blocks_between(args, floor, ceiling):
+                    logger.warning(f"Anima: --anima_ckpt_skip_budget_by_tokens {ceiling}:{budget:g} has no effect: no Block"
+                                   f" skips checkpointing at {floor}..{ceiling} tokens (see"
+                                   " --anima_ckpt_skip_blocks_by_tokens) / 이 토큰 구간에는 체크포인트를 건너뛰는"
+                                   " 블록이 없어 예산이 적용되지 않습니다")
+        if low < CKPT_SKIP_BUDGET_FLASH_FLOOR:
+            logger.warning(f"Anima: --anima_ckpt_skip_budget_by_tokens {low:g} is below {CKPT_SKIP_BUDGET_FLASH_FLOOR}: on"
+                           " Anima 2.9B LoKr+DoRA the partitioner then recomputed both flash attention forwards of a"
+                           " Block in backward (0.5 at 16,384 tokens, 0.4 at 4,096 / 9,216), which costs time and not"
+                           " only memory")
+
+
+def _budget_bands(budgets) -> list[tuple[int, int]]:
+    """The inclusive token range of every budget row: (previous ceiling + 1, its ceiling)."""
+    floors = [1] + [ceiling + 1 for ceiling, _ in budgets[:-1]]
+    return [(floor, ceiling) for floor, (ceiling, _) in zip(floors, budgets)]
+
+
+def _skips_blocks_between(args, floor: int, ceiling: int) -> bool:
+    """Whether some token count in floor..ceiling has Blocks that skip checkpointing. Before the model is loaded: 'all'
+    and the N1 / N2 shorthands count as skipping (0 Blocks of a table row and a fixed N of 0 do not)."""
+    spec = getattr(args, "anima_ckpt_skip_blocks_by_tokens", None)
+    n1, n2 = checkpoint_token_limits(args)
+    rows = list(_parse_ckpt_skip_table(spec)) if spec else [(n1, "all")] * bool(n1) + [(n2, "half")] * bool(n2 > n1)
+    fixed = int(getattr(args, "gradient_checkpointing_skip_blocks", 0) or 0)
+    start = floor
+    for limit, k in rows:  # ascending ceilings: row covers start..limit
+        if limit >= start:
+            if k:  # 'all', 'half' or a positive count
+                return True
+            start = limit + 1
+            if start > ceiling:
+                return False
+    return bool(fixed)  # above the table the fixed N applies
 
 
 def validate_checkpoint_token_limits(args) -> None:
@@ -498,6 +592,7 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
         self.addift_pair_settings = None
         self._tsm_grouped_supported = True  # TSM-LoKr tsm_grouped_accumulation: see get_noise_pred_and_target
         self._ckpt_skips_logged = set()  # per-token-count checkpointing modes announced once (get_noise_pred_and_target)
+        self._ckpt_budgets_logged = set()  # --anima_ckpt_skip_budget_by_tokens: the budgets announced once
         self._train_dataset_group = None  # --anima_block_compile: the buckets' token counts (after_network_loaded)
         self._tier_timer = None  # --anima_tier_timing: library/tier_timing.TierTimer, created at the first micro-step
         if os.environ.get("ANIMA_CKPT_SKIP_PROBE") == "1":
@@ -1582,6 +1677,8 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
             soft_marks=True if getattr(args, "anima_block_compile_soft_marks", False) else None,
             skip_call=skip,
             stream_fp32=bool(getattr(args, "anima_stream_fp32", False)),
+            skip_budgets=[budget for _, budget in parse_ckpt_skip_budget_table(
+                getattr(args, "anima_ckpt_skip_budget_by_tokens", None) if args.gradient_checkpointing else None)],
         )
         anima_block_compile.apply_activation_memory_budget(float(args.anima_activation_memory_budget),
                                                            bool(args.gradient_checkpointing))
@@ -1825,6 +1922,16 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
                 band = f"≤{limit}" if limit is not None else f">{table[-1][0]}" if table else "all"
                 logger.info("checkpointed %s/%s (last %s kept) for %s tokens (this micro-step: %s)",
                             m.num_blocks - k, m.num_blocks, k, band, tokens)
+        if is_train and args.gradient_checkpointing and getattr(args, "anima_ckpt_skip_budget_by_tokens", None):
+            # from the tokens of every micro-step, not from a change of the skip count: two tiers may share one k
+            m = accelerator.unwrap_model(anima)
+            tokens = micro_step_tokens(latents, anima_patch_spatial(m))
+            budget = checkpoint_skip_budget_for_tokens(args, tokens)
+            anima_block_compile.set_skip_budget(m, budget)
+            if budget not in self._ckpt_budgets_logged:
+                self._ckpt_budgets_logged.add(budget)
+                logger.info("activation memory budget %g for the Blocks that skip checkpointing (this micro-step: %s"
+                            " tokens)", budget, tokens)
 
         if args.ileco:
             return self.get_ileco_noise_pred_and_target(
@@ -2271,6 +2378,22 @@ def setup_parser() -> argparse.ArgumentParser:
                         help="ascending inclusive micro-step token ceilings and non-increasing tail skip counts,"
                              " e.g. 1024:all,4096:12,9216:3; tokens = rows x DiT tokens per sample."
                              " Cannot be combined with N1/N2 shorthands or --blocks_to_swap")
+    parser.add_argument("--anima_ckpt_skip_budget_by_tokens", type=str, default=None,
+                        help="with --anima_block_compile and Blocks that skip checkpointing (--anima_ckpt_skip_blocks_by_tokens,"
+                             " N1/N2, --gradient_checkpointing_skip_blocks): ascending inclusive micro-step token ceilings"
+                             " and the activation memory budget of those Blocks in (0, 1], e.g. 1024:1.0,9216:0.7 = 0.7"
+                             " for 1,025..9,216 tokens and 1.0 (off) elsewhere; above the last ceiling 1.0. Below 1.0 the"
+                             " AOT partitioner saves fewer of a skipped Block's activations and recomputes the cheap ones"
+                             " in backward (torch.autograd.graph.region_activation_memory_budget, torch >= 2.14), so more"
+                             " Blocks of that tier can skip checkpointing in the same VRAM: raise the tier's skip count"
+                             " with it, alone it only adds work. Checkpointed Blocks keep the default. Counted on Anima"
+                             " 2.9B LoKr+DoRA (CPU graph probe): 0.6..0.9 halve a skipped Block's saved bytes with no"
+                             " matmul and no flash forward recomputed; 0.5 at 16,384 tokens and 0.4 at 4,096 / 9,216"
+                             " recompute both flash forwards. A compile cache of its own. Results may differ from 1.0 by"
+                             " rounding (the recomputed values are fused differently). Needs the inductor or aot_eager"
+                             " backend and cannot be combined with --split_attn. Not applied to the calls block compile"
+                             " runs eager (a mixed-timestep TSM chunk, a mixed-expert routed-lokr chunk) nor past"
+                             " --anima_block_compile_recompile_limit (warned once): those keep every activation")
     parser.add_argument("--anima_no_checkpoint_max_tokens", type=int, default=0,
                         help="N1 shorthand for N1:all (skip every Block up to this micro-step token count);"
                              " 0 = off. Cannot be combined with a skip table or --blocks_to_swap")
@@ -2385,7 +2508,8 @@ def setup_parser() -> argparse.ArgumentParser:
                              " partitioner may keep (below 1.0 it recomputes the cheapest intermediates in backward"
                              " instead of saving them: a memory knob between no checkpointing and checkpointing)."
                              " Ignored under --gradient_checkpointing (the recompute pass could select a different graph,"
-                             " pytorch #166926). 1.0 = off")
+                             " pytorch #166926); there --anima_ckpt_skip_budget_by_tokens sets it for the Blocks that"
+                             " skip checkpointing. 1.0 = off")
     parser.add_argument("--anima_tier_timing", action="store_true",
                         help="time every micro-step's forward + backward (one chunk: a bucket batch or its token-budget /"
                              " --step_rows piece) and group the times by resolution tier - the nearest of 512^2 = 1024,"
