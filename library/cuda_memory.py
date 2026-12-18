@@ -38,6 +38,7 @@ logger = logging.getLogger(__name__)
 GIB = 2**30
 _CAP: dict = {}  # device index -> cap in bytes (fraction x total, as the allocator computes it)
 _RUN_PEAK: dict = {}  # device index -> (max allocated, max reserved) bytes the MemLog rows cleared (run_peaks)
+_WINDOW_PEAK: dict = {}  # device index -> the same, cleared by reset_peaks since the last MemLog row (MemLog.mark)
 
 
 def _rank() -> int:
@@ -168,6 +169,20 @@ def run_peaks(device) -> Optional[tuple]:
             max(before[1], int(torch.cuda.max_memory_reserved(d))))
 
 
+def reset_peaks(device) -> None:
+    """Reset torch's peak counters for a caller that measures a span of its own (--anima_ckpt_skip_keep_free_gib: one
+    micro-step). What the counters held is kept for run_peaks and for the next MemLog row, whose max_* stay the peaks
+    of its whole window."""
+    d = _cuda(device)
+    if d is None:
+        return
+    now = (int(torch.cuda.max_memory_allocated(d)), int(torch.cuda.max_memory_reserved(d)))
+    for kept in (_RUN_PEAK, _WINDOW_PEAK):
+        before = kept.get(d.index, (0, 0))
+        kept[d.index] = (max(before[0], now[0]), max(before[1], now[1]))
+    torch.cuda.reset_peak_memory_stats(d)
+
+
 def maybe_empty_cache(args, device, global_step: int) -> bool:
     """At an optimizer-step boundary. True when the cache was released."""
     d = _cuda(device)
@@ -208,6 +223,7 @@ class MemLog:
         d = self.device
         s = torch.cuda.memory_stats(d)
         free, total = torch.cuda.mem_get_info(d)
+        window = _WINDOW_PEAK.pop(d.index, (0, 0))  # what reset_peaks cleared inside this window
         row = {
             "where": where,
             "step": global_step,
@@ -216,8 +232,8 @@ class MemLog:
             "rank": _rank(),
             "allocated": torch.cuda.memory_allocated(d) / GIB,
             "reserved": torch.cuda.memory_reserved(d) / GIB,
-            "max_allocated": torch.cuda.max_memory_allocated(d) / GIB,  # since the previous entry
-            "max_reserved": torch.cuda.max_memory_reserved(d) / GIB,
+            "max_allocated": max(window[0], torch.cuda.max_memory_allocated(d)) / GIB,  # since the previous entry
+            "max_reserved": max(window[1], torch.cuda.max_memory_reserved(d)) / GIB,
             "inactive_split": s.get("inactive_split_bytes.all.current", 0) / GIB,  # fragmentation the cap cannot free
             "inactive_split_peak": s.get("inactive_split_bytes.all.peak", 0) / GIB,
             "device_used": (total - free) / GIB,  # whole GPU, all processes (~ nvidia-smi)

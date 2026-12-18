@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import os
 import time
 from functools import lru_cache
@@ -21,6 +22,8 @@ from library import (
     anima_models,
     anima_train_utils,
     anima_utils,
+    ckpt_skip_auto,
+    cuda_memory,
     flux_train_utils,
     micro_batch,
     tier_timing,
@@ -182,6 +185,18 @@ def validate_checkpoint_skip_args(args) -> None:
             args.anima_no_checkpoint_max_tokens = args.anima_half_checkpoint_max_tokens = 0
         elif int(getattr(args, "blocks_to_swap", 0) or 0) > 0:
             raise ValueError("checkpoint skipping cannot be combined with --blocks_to_swap")
+    keep_free = getattr(args, "anima_ckpt_skip_keep_free_gib", None)
+    if keep_free is not None:
+        if not (math.isfinite(keep_free) and keep_free > 0):
+            raise ValueError(f"--anima_ckpt_skip_keep_free_gib must be a positive number of GiB, got {keep_free}")
+        if not args.gradient_checkpointing:
+            logger.warning("Anima: --anima_ckpt_skip_keep_free_gib ignored because --gradient_checkpointing is not enabled")
+            args.anima_ckpt_skip_keep_free_gib = None
+        elif not ckpt_skip_switching(args):
+            raise ValueError("--anima_ckpt_skip_keep_free_gib lowers the per-micro-step skip counts of"
+                             " --anima_ckpt_skip_blocks_by_tokens (or the N1/N2 token limits): set one of them, it is the"
+                             " upper bound / 건너뛸 블록 수의 상한이 되는 --anima_ckpt_skip_blocks_by_tokens(또는"
+                             " N1/N2)를 함께 지정하세요")
     budgets = parse_ckpt_skip_budget_table(getattr(args, "anima_ckpt_skip_budget_by_tokens", None))
     if budgets:
         if not args.gradient_checkpointing:
@@ -295,9 +310,12 @@ def checkpoint_mode_for_tokens(args, tokens: int, swapping: bool, num_blocks: in
     return CKPT_NONE if k == num_blocks else CKPT_PARTIAL if k else CKPT_ALL
 
 
-def apply_checkpointing_for_tokens(anima, args, tokens: int, unsloth: bool, swapping: bool) -> int:
-    """Apply a tail skip count only when its token tier changes; fixed N is set during prepare."""
+def apply_checkpointing_for_tokens(anima, args, tokens: int, unsloth: bool, swapping: bool, skip: Optional[int] = None) -> int:
+    """Apply a tail skip count only when it changes; fixed N is set during prepare. skip: a count at or below the
+    table's for these tokens (--anima_ckpt_skip_keep_free_gib), None = the table's."""
     k = checkpoint_skip_for_tokens(args, tokens, swapping, anima.num_blocks)
+    if skip is not None:
+        k = max(0, min(k, int(skip)))
     if not args.gradient_checkpointing or swapping or not ckpt_skip_switching(args):
         return k
     if getattr(anima, "_anima_ckpt_skip", None) == k:
@@ -593,6 +611,13 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
         self._tsm_grouped_supported = True  # TSM-LoKr tsm_grouped_accumulation: see get_noise_pred_and_target
         self._ckpt_skips_logged = set()  # per-token-count checkpointing modes announced once (get_noise_pred_and_target)
         self._ckpt_budgets_logged = set()  # --anima_ckpt_skip_budget_by_tokens: the budgets announced once
+        self._ckpt_auto = None  # --anima_ckpt_skip_keep_free_gib: library/ckpt_skip_auto.SkipController, at the first micro-step
+        self._ckpt_auto_open = False  # between on_micro_step_start and on_micro_step_end: the forwards the option chooses for
+        self._ckpt_auto_pending = None  # (tokens, skip count, bytes allocated, bytes reserved) at the start of the running
+        # micro-step; False = more than one forward in it
+        self._ckpt_auto_last = {}  # micro-step tokens -> the skip count last chosen
+        self._ckpt_auto_changes = {}  # micro-step tokens -> how often its count changed (the log is limited)
+        self._ckpt_last_k = None  # the skip count of the last training forward (ANIMA_CKPT_SKIP_PROBE)
         self._train_dataset_group = None  # --anima_block_compile: the buckets' token counts (after_network_loaded)
         self._tier_timer = None  # --anima_tier_timing: library/tier_timing.TierTimer, created at the first micro-step
         if os.environ.get("ANIMA_CKPT_SKIP_PROBE") == "1":
@@ -1719,14 +1744,20 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
         started, tokens, k, output_dir = span
         torch.cuda.synchronize(accelerator.device)
         elapsed = time.perf_counter() - started
+        if self._ckpt_last_k is not None:  # what the forward ran with (--anima_ckpt_skip_keep_free_gib lowers the table's)
+            k = self._ckpt_last_k
         record = dict(tokens=tokens, k=k, max_allocated=torch.cuda.max_memory_allocated(accelerator.device),
                       reserved=torch.cuda.memory_reserved(accelerator.device), time=elapsed)
+        if self._ckpt_auto is not None:  # --anima_ckpt_skip_keep_free_gib: what its choice is made from
+            record.update(table_k=span[2], allocated=torch.cuda.memory_allocated(accelerator.device),
+                          device_free=torch.cuda.mem_get_info(accelerator.device)[0], flushes=self._ckpt_auto.flushes)
         os.makedirs(output_dir, exist_ok=True)
         path = os.path.join(output_dir, f"anima_ckpt_skip_probe.rank{accelerator.process_index}.jsonl")
         with open(path, "a", encoding="utf-8") as stream:
             stream.write(json.dumps(record) + "\n")
 
     def on_micro_step_start(self, args, accelerator, sub_batch, unet):
+        self._ckpt_auto_open, self._ckpt_auto_pending = True, None  # --anima_ckpt_skip_keep_free_gib: a micro-step begins
         if not getattr(args, "anima_tier_timing", False):
             return
         if self._tier_timer is None:
@@ -1736,6 +1767,68 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
     def on_micro_step_end(self, args, accelerator):
         if self._tier_timer is not None:
             self._tier_timer.stop()
+        pending, self._ckpt_auto_pending, self._ckpt_auto_open = self._ckpt_auto_pending, None, False
+        if pending:  # forward and backward are done: the allocator's peak since _auto_skip_for_micro_step reset it
+            tokens, k, allocated, reserved = pending
+            device = accelerator.device
+            self._ckpt_auto.observe(tokens, k, int(torch.cuda.max_memory_allocated(device)), allocated, reserved,
+                                    int(torch.cuda.memory_reserved(device)))
+
+    CKPT_AUTO_LOGGED_CHANGES = 12
+
+    @staticmethod
+    def _ckpt_auto_memory(device) -> tuple[int, int, int]:
+        """(bytes this process has reserved, bytes the card has free for it, bytes this process has allocated). Free is of
+        the whole card, every process; under --cuda_memory_fraction no more than the cap leaves."""
+        reserved = int(torch.cuda.memory_reserved(device))
+        free = int(torch.cuda.mem_get_info(device)[0])
+        cap = cuda_memory.cap_bytes(device)
+        if cap:
+            free = min(free, max(0, cap - reserved))
+        return reserved, free, int(torch.cuda.memory_allocated(device))
+
+    def _auto_skip_for_micro_step(self, args, accelerator, model, tokens: int) -> Optional[int]:
+        """--anima_ckpt_skip_keep_free_gib: this micro-step's skip count from the VRAM left (library/ckpt_skip_auto.py),
+        None when the option does not apply. Starts the peak measurement on_micro_step_end reads. A training forward
+        outside a micro-step of the loop (the GoRA / RaLoRA gradient pre-computation) keeps the table: nothing would
+        measure it."""
+        keep_free = getattr(args, "anima_ckpt_skip_keep_free_gib", None)
+        if not keep_free or self.is_swapping_blocks or not self._ckpt_auto_open:
+            return None
+        device = accelerator.device
+        if device.type != "cuda":
+            return None
+        gib = ckpt_skip_auto.GIB
+        controller = self._ckpt_auto
+        if controller is None:
+            controller = self._ckpt_auto = ckpt_skip_auto.SkipController(int(keep_free * gib))
+            if os.environ.get("TSM_LOKR_MEMLOG"):
+                logger.warning("--anima_ckpt_skip_keep_free_gib resets the CUDA peak counters every micro-step: the max_*"
+                               " values of TSM_LOKR_MEMLOG rows are peaks since the micro-step began, not since the last row")
+        cap = checkpoint_skip_for_tokens(args, tokens, False, model.num_blocks)
+        reserved, free, allocated = self._ckpt_auto_memory(device)
+        if controller.should_flush(free):
+            torch.cuda.empty_cache()
+            controller.flushed()
+            was = free
+            reserved, free, allocated = self._ckpt_auto_memory(device)
+            logger.warning(f"--anima_ckpt_skip_keep_free_gib: the card had {was / gib:.2f} GiB free, the CUDA cache was"
+                           f" released ({free / gib:.2f} GiB free now, flush {controller.flushes}, the next one not before"
+                           f" {controller.flush_wait} micro-steps); the skip counts follow"
+                           " / GPU 여유가 줄어 캐시를 비웠습니다. 건너뛸 블록 수를 다시 맞춥니다")
+        k = controller.choose(tokens, cap, reserved, free, allocated)
+        cuda_memory.reset_peaks(device)
+        self._ckpt_auto_pending = (tokens, k, allocated, reserved) if self._ckpt_auto_pending is None else False
+        if self._ckpt_auto_last.get(tokens) != k:
+            self._ckpt_auto_last[tokens] = k
+            changes = self._ckpt_auto_changes[tokens] = self._ckpt_auto_changes.get(tokens, 0) + 1
+            if changes <= self.CKPT_AUTO_LOGGED_CHANGES:  # the walk-up and a few more: a count that alternates between
+                # two neighbours (the first micro-step of an accumulation window has no gradients yet) is not a line each
+                last = "; later changes of this token count only in the epoch summary" \
+                    if changes == self.CKPT_AUTO_LOGGED_CHANGES else ""
+                logger.info(f"checkpoint skip by free VRAM: {tokens} tokens -> last {k} Blocks kept (table {cap}); reserved"
+                            f" {reserved / gib:.2f} GiB, card free {free / gib:.2f} GiB, keep {keep_free:g} GiB{last}")
+        return k
 
     def on_optimizer_step_end(self, args, accelerator, global_step: int, is_tracking: bool):
         if anima_models.CKPT_NOGRAD_MERGED:
@@ -1757,6 +1850,10 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
             self._ckpt_merged_logged = True  # once, after an epoch has touched every tier: what the cache holds
             held = ckpt_merged_bytes(accelerator.unwrap_model(self._ckpt_merged_unet)) if self._ckpt_merged_unet else 0
             logger.info(f"--anima_ckpt_nograd_merged: {held / 2**30:.2f} GiB of cached merged LoKr weights")
+        if self._ckpt_auto is not None and self._ckpt_auto_last:
+            chosen = ", ".join(f"{tokens}:{k}" for tokens, k in sorted(self._ckpt_auto_last.items()))
+            logger.info(f"checkpoint skip by free VRAM, epoch {epoch + 1}: tokens:kept Blocks {chosen}; cache flushes"
+                        f" {self._ckpt_auto.flushes}")
         if self._tier_timer is not None:
             stats = self._tier_timer.epoch_report()
             self._tier_timer.publish(self.run_controller, stats, model="anima", scope="epoch", step=global_step)
@@ -1913,9 +2010,11 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
         if is_train and args.gradient_checkpointing and ckpt_skip_switching(args):
             m = accelerator.unwrap_model(anima)
             tokens = micro_step_tokens(latents, anima_patch_spatial(m))
+            auto = self._auto_skip_for_micro_step(args, accelerator, m, tokens)
             k = apply_checkpointing_for_tokens(m, args, tokens, self._use_unsloth_offload_checkpointing,
-                                              self.is_swapping_blocks)
-            if k not in self._ckpt_skips_logged:
+                                              self.is_swapping_blocks, skip=auto)
+            self._ckpt_last_k = k
+            if auto is None and k not in self._ckpt_skips_logged:
                 self._ckpt_skips_logged.add(k)
                 table = _checkpoint_skip_table(args, m.num_blocks)
                 limit = next((limit for limit, _ in table if tokens <= limit), None)
@@ -2378,6 +2477,19 @@ def setup_parser() -> argparse.ArgumentParser:
                         help="ascending inclusive micro-step token ceilings and non-increasing tail skip counts,"
                              " e.g. 1024:all,4096:12,9216:3; tokens = rows x DiT tokens per sample."
                              " Cannot be combined with N1/N2 shorthands or --blocks_to_swap")
+    parser.add_argument("--anima_ckpt_skip_keep_free_gib", type=float, default=None,
+                        help="with --anima_ckpt_skip_blocks_by_tokens (or the N1/N2 token limits): keep this many GiB of the"
+                             " whole card free. Every micro-step the skip count of the table is lowered (never raised) until"
+                             " the micro-step's peak fits in what this process has reserved plus what the card has free beyond"
+                             " this margin, so the table becomes an upper bound and may be generous (e.g. 1024:all,4096:all,"
+                             "9216:20). The need per token count and skip count is measured in the run: the first visits of a"
+                             " token count walk up (0, 1, 2, 3, then at most double). When less than three quarters of the"
+                             " margin is free (another program took memory) the CUDA cache is released and the counts"
+                             " follow; a release that does not help is repeated at doubling intervals. Without it a"
+                             " table tuned for one state of the card overflows when the desktop takes more: on Windows the"
+                             " allocator then grows into shared memory and every micro-step takes about twice as long, with"
+                             " no error. The chosen counts depend on the memory state, so runs are not reproducible Block for"
+                             " Block (the gradients are the same). CUDA only; default off (library/ckpt_skip_auto.py)")
     parser.add_argument("--anima_ckpt_skip_budget_by_tokens", type=str, default=None,
                         help="with --anima_block_compile and Blocks that skip checkpointing (--anima_ckpt_skip_blocks_by_tokens,"
                              " N1/N2, --gradient_checkpointing_skip_blocks): ascending inclusive micro-step token ceilings"

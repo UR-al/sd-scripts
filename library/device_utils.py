@@ -115,6 +115,10 @@ def get_device_memory_stats() -> list[dict]:
             for i in range(backend.device_count()):
                 reserved = backend.memory_reserved(i)
                 peak = backend.max_memory_allocated(i)
+                if device_type == "cuda":  # the counter may have been reset mid-run (cuda_memory.reset_peaks keeps the run's)
+                    from library import cuda_memory
+
+                    peak = max(peak, cuda_memory._RUN_PEAK.get(i, (0, 0))[0])
                 if reserved == 0 and peak == 0:
                     continue  # this process does not use the device
                 stats.append(
