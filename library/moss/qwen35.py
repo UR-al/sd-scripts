@@ -7,8 +7,9 @@
 # bit-exact on 4 layers, bf16 cosine >= 0.99999); tests/test_moss_models.py pins the tokenizer golden ids.
 
 import os
+from collections import OrderedDict
 from dataclasses import dataclass
-from typing import List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence
 
 import torch
 from torch import nn
@@ -93,13 +94,26 @@ def chunk_gated_delta_rule(query, key, value, g, beta, chunk_size=64):
     pad = (chunk_size - length % chunk_size) % chunk_size
     query, key, value = (F.pad(t, (0, 0, 0, pad)) for t in (query, key, value))
     beta, g = F.pad(beta, (0, pad)), F.pad(g, (0, pad))
-    total = length + pad
     query = query * (1 / (query.shape[-1] ** 0.5))
     v_beta = value * beta.unsqueeze(-1)
     k_beta = key * beta.unsqueeze(-1)
     query, key, value, k_beta, v_beta = [t.reshape(t.shape[0], t.shape[1], -1, chunk_size, t.shape[-1])
                                          for t in (query, key, value, k_beta, v_beta)]
     g = g.reshape(g.shape[0], g.shape[1], -1, chunk_size).cumsum(dim=-1)
+    if _CHUNK_GRAPHS.usable(query):
+        out = _CHUNK_GRAPHS.run(query, key, v_beta, k_beta, g)
+    else:
+        out = _chunk_core(query, key, v_beta, k_beta, g)
+    out = out.reshape(out.shape[0], out.shape[1], -1, out.shape[-1])[:, :, :length]
+    return out.transpose(1, 2).contiguous().to(initial_dtype)
+
+
+def _chunk_core(query, key, v_beta, k_beta, g):
+    """The chunked part of ``chunk_gated_delta_rule`` (op for op as before the split): inputs reshaped to
+    [B, H, N, C, D] (``g`` [B, H, N, C], already cumsum'ed) -> output [B, H, N, C, Dv]. Shapes depend only on the
+    chunk count N, so a handful of CUDA graphs cover every caption length (see ``_ChunkGraphCache``)."""
+    batch, heads, _, chunk_size, k_dim = key.shape
+    v_dim = v_beta.shape[-1]
     upper = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device), diagonal=0)
     decay = ((g.unsqueeze(-1) - g.unsqueeze(-2)).tril().exp().float()).tril()
     attn = -((k_beta @ key.transpose(-1, -2)) * decay).masked_fill(upper, 0)
@@ -112,15 +126,105 @@ def chunk_gated_delta_rule(query, key, value, g, beta, chunk_size=64):
     k_cumdecay = attn @ (k_beta * g.exp().unsqueeze(-1))
     state = torch.zeros(batch, heads, k_dim, v_dim, dtype=value.dtype, device=value.device)
     out = torch.zeros_like(value)
-    for i in range(total // chunk_size):
+    for i in range(key.shape[2]):
         q_i, k_i, v_i = query[:, :, i], key[:, :, i], value[:, :, i]
         a = q_i @ k_i.transpose(-1, -2) * decay[:, :, i]
         v_new = v_i - k_cumdecay[:, :, i] @ state
         out[:, :, i] = (q_i * g[:, :, i, :, None].exp()) @ state + a @ v_new
         state = state * g[:, :, i, -1, None, None].exp() + (
             k_i * (g[:, :, i, -1, None] - g[:, :, i]).exp()[..., None]).transpose(-1, -2) @ v_new
-    out = out.reshape(out.shape[0], out.shape[1], -1, out.shape[-1])[:, :, :length]
-    return out.transpose(1, 2).contiguous().to(initial_dtype)
+    return out
+
+
+class _ChunkGraphCache:
+    """CUDA-graph replay of ``_chunk_core`` for inference (TE caching, sample prompts).
+
+    The 63-step intra-chunk loop and the chunk loop launch ~14,000 tiny kernels per forward (24 DeltaNet layers), so a
+    prompt of a few hundred tokens is bound by launch overhead (~0.19 s per forward), not math. A graph captured for
+    one input shape replays the very same kernels in the same order with one launch, so the output is bit-identical to
+    the eager path. The core's shapes depend only on the chunk count (64 tokens per chunk), so all layers and all
+    caption lengths in the same chunk count share one graph. The first call for a shape runs eagerly (it also loads the
+    kernels, which must not happen during capture); the next call captures. A capture or replay error switches the
+    cache off for this process and falls back to the eager path. ``MOSS_QWEN35_CUDA_GRAPH=0`` disables it.
+    Same design as library/anima38/qwen35.py ``_ScanGraphCache``.
+    """
+
+    def __init__(self, max_graphs: int = 16):
+        # strip(): cmd's `set VAR=0 && ...` leaves a trailing space in the value
+        self.enabled = os.environ.get("MOSS_QWEN35_CUDA_GRAPH", "1").strip().lower() not in ("0", "off", "false", "no")
+        self.capture_streams: Dict[torch.device, "torch.cuda.Stream"] = {}  # one side stream per device
+        self.max_graphs = max_graphs
+        self.graphs: "OrderedDict[tuple, tuple]" = OrderedDict()  # key -> (graph, static inputs, static output)
+        self.seen: set = set()
+
+    def usable(self, tensor: torch.Tensor) -> bool:
+        return (
+            self.enabled
+            and tensor.is_cuda
+            and not torch.is_grad_enabled()
+            and not torch.cuda.is_current_stream_capturing()
+        )
+
+    def clear(self) -> None:
+        """Drop every captured graph (and the memory pools they hold), e.g. when the text encoder is released."""
+        self.graphs.clear()
+        self.seen.clear()
+
+    def _disable(self, error: Exception) -> None:
+        self.enabled = False
+        self.clear()
+        logger.warning(f"MOSS Qwen3.5 DeltaNet CUDA graph disabled, using the eager path: {error!r}")
+
+    def run(self, *inputs: torch.Tensor) -> torch.Tensor:
+        key = (tuple(tuple(t.shape) for t in inputs), inputs[0].device)
+        with torch.cuda.device(inputs[0].device):
+            entry = self.graphs.get(key)
+            if entry is None:
+                if key not in self.seen:
+                    self.seen.add(key)
+                    return _chunk_core(*inputs)
+                try:
+                    entry = self._capture(inputs)
+                except Exception as error:  # never let the speedup break caching
+                    self._disable(error)
+                    return _chunk_core(*inputs)
+                self.graphs[key] = entry
+                while len(self.graphs) > self.max_graphs:
+                    self.graphs.popitem(last=False)
+            else:
+                self.graphs.move_to_end(key)
+            graph, static_inputs, static_output = entry
+            try:
+                for static, value in zip(static_inputs, inputs):
+                    static.copy_(value)
+                graph.replay()
+                return static_output.clone()
+            except Exception as error:
+                self._disable(error)
+                return _chunk_core(*inputs)
+
+    def _capture(self, inputs):
+        # Capture outside inference mode: the static buffers (and the CUDA generator state that capture_begin registers
+        # on the first capture) must be normal tensors, or a later capture/copy outside inference mode fails with
+        # "Inplace update to inference tensor". The capture stream is per device.
+        device = inputs[0].device
+        stream = self.capture_streams.get(device)
+        if stream is None:
+            stream = self.capture_streams[device] = torch.cuda.Stream(device=device)
+        with torch.inference_mode(False), torch.no_grad():
+            static_inputs = [t.clone() for t in inputs]
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                static_output = _chunk_core(*static_inputs)
+        return graph, static_inputs, static_output
+
+
+_CHUNK_GRAPHS = _ChunkGraphCache()
+
+
+def clear_chunk_graphs() -> None:
+    """Free the DeltaNet CUDA graphs (call when the Qwen3.5 text encoder is released)."""
+    _CHUNK_GRAPHS.clear()
 
 
 class GatedDeltaNet(nn.Module):

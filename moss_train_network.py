@@ -128,6 +128,9 @@ class MossNetworkTrainer(train_network.NetworkTrainer):
     def get_adaptive_model_type(self, args) -> str:
         return "flow_matching"
 
+    def stop_after_caching(self, args) -> bool:
+        return bool(getattr(args, "moss_cache_only", False))
+
     # ---- checks / models ------------------------------------------------------------------------------------
     def assert_extra_args(self, args, train_dataset_group: Union[train_util.DatasetGroup, train_util.MinimalDataset],
                           val_dataset_group: Optional[train_util.DatasetGroup]):
@@ -139,6 +142,7 @@ class MossNetworkTrainer(train_network.NetworkTrainer):
         if not args.moss_text_encoder:
             raise ValueError("MOSS-Image: --moss_text_encoder (qwen3.5_9b_moss_image_sft_bf16.safetensors) is required")
         strategy.check_moss_text_encoder_path(args.moss_text_encoder)
+        check_cache_only_args(args)
         self._sigma_sampler = flow.MossSigmaSampler(args)
 
     def load_target_model(self, args, weight_dtype, accelerator):
@@ -498,10 +502,25 @@ class MossNetworkTrainer(train_network.NetworkTrainer):
         metadata.update(moss_train_utils.moss_metadata(args))
 
 
+def check_cache_only_args(args) -> None:
+    """--moss_cache_only is only useful when both caches go to disk (an in-memory cache dies with the process)."""
+    if not getattr(args, "moss_cache_only", False):
+        return
+    missing = [name for name in ("cache_latents", "cache_latents_to_disk", "cache_text_encoder_outputs",
+                                 "cache_text_encoder_outputs_to_disk") if not getattr(args, name, False)]
+    if missing:
+        raise ValueError(f"MOSS-Image: --moss_cache_only needs {', '.join(missing)} (the caches must be written to disk)")
+
+
 def setup_parser() -> argparse.ArgumentParser:
     parser = train_network.setup_parser()
     train_util.add_dit_training_arguments(parser)
     moss_train_utils.add_moss_training_arguments(parser)
+    parser.add_argument("--moss_cache_only", action="store_true",
+                        help="cache the latents and text-encoder outputs to disk, then end without training (run it while"
+                             " the GPU is idle; the training run started later with the same settings finds the caches"
+                             " valid and goes straight to training). Needs cache_latents_to_disk and"
+                             " cache_text_encoder_outputs_to_disk")
     parser.add_argument("--unsloth_offload_checkpointing", action="store_true",
                         help="offload activations to CPU RAM with async transfers (faster than --cpu_offload_checkpointing);"
                              " not with --cpu_offload_checkpointing or --blocks_to_swap")

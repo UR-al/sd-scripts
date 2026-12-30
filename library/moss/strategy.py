@@ -23,7 +23,7 @@ from library.strategy_base import (LatentsCachingStrategy, TextEncoderOutputsCac
 from library.utils import setup_logging
 
 from .captions import info_caption_digest, npz_key
-from .qwen35 import MAX_TOKENS, MossQwen35TextEncoder, MossTokenizer, load_moss_text_encoder
+from .qwen35 import MAX_TOKENS, MossQwen35TextEncoder, MossTokenizer, clear_chunk_graphs, load_moss_text_encoder
 from .vae import moss_vae_encode
 
 setup_logging()
@@ -101,6 +101,7 @@ class MossTextEncoderProvider:
 
     def release(self) -> None:
         self._model = None
+        clear_chunk_graphs()  # the DeltaNet CUDA graphs hold their own memory pools
 
 
 class MossTextEncoderStub(nn.Module):

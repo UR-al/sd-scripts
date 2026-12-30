@@ -436,6 +436,10 @@ class NetworkTrainer:
         for tracker in other_trackers:
             tracker.log(logs, step=step_value)
 
+    def stop_after_caching(self, args) -> bool:
+        """True: end the run once the latents and text-encoder outputs are cached (e.g. MOSS --moss_cache_only)."""
+        return False
+
     def assert_extra_args(
         self,
         args,
@@ -2802,6 +2806,11 @@ class NetworkTrainer:
         self.cache_text_encoder_outputs_if_needed(args, accelerator, unet, vae, text_encoders, train_dataset_group, weight_dtype)
         if val_dataset_group is not None:
             self.cache_text_encoder_outputs_if_needed(args, accelerator, unet, vae, text_encoders, val_dataset_group, weight_dtype)
+
+        if self.stop_after_caching(args):
+            accelerator.wait_for_everyone()
+            logger.info("cache only: the latents and text-encoder outputs are cached; ending before the model is loaded for training")
+            return
 
         # Initial in-memory caption TE variant generation.
         # TE models may have been moved back to CPU by cache_text_encoder_outputs_if_needed
